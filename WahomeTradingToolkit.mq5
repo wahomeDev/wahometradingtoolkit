@@ -1,0 +1,1534 @@
+#property strict
+#property version   "4.00"
+#property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
+
+//+------------------------------------------------------------------+
+//| Wahome Trading Toolkit                                             |
+//| Clock times are EAT (UTC+3), converted to broker server time.    |
+//| ALERTS: price touching PDH/PDL/PWH/PWL (voice names the          |
+//| instrument), and session times (announced by one chart only).    |
+//| This EA never places trades.                                     |
+//+------------------------------------------------------------------+
+
+//--------------------------- INPUTS --------------------------------
+
+enum ENUM_SERVER_DST { SERVER_DST_NONE, SERVER_DST_US, SERVER_DST_EUROPE };
+
+input group "News warning (MT5 economic calendar)"
+input bool ShowNewsPanel = true;              // US and Japan 2 and 3 star news panel
+input bool NewsVoice = true;                  // Voice at 2 hours and 5 minutes before
+input bool TestNewsOnStart = false;           // Show a sample panel and play a sample warning
+
+input group "Sweeps and structure"
+input bool ShowSweeps = true;                 // Mark M15 sweeps of PDH / PDL
+input bool SweepVoice = true;                 // Voice when a sweep candle closes
+input int SwingBars = 3;                      // Candles each side of a swing point
+
+input group "History (backtesting)"
+input int HistoryMaxDaysOnScreen = 20;        // History hides if more days are on screen
+
+input group "Session Lines (Winter trading clock, EAT)"
+input bool ShowSessionLines = true;           // Draw the 7 session lines
+input bool ShowSessionLabels = true;          // Show the label beside each line
+input int SessionDaysBack = 1;                // Previous days to draw (1 = yesterday)
+input int SessionDaysAhead = 2;               // Days ahead to draw
+input bool UseAutoServerOffset = true;        // Detect the broker server time automatically
+input int ManualServerUtcOffsetHours = 2;     // Used only if auto-detect is off
+input ENUM_SERVER_DST ServerClockRule = SERVER_DST_US; // Broker server summer-time rule
+
+input group "Previous Day / Week Levels"
+input bool ShowDailyLevels = true;            // PDH and PDL
+input bool ShowWeeklyLevels = true;           // PWH and PWL
+input bool ShowMidpoints = true;              // PDEQ and PWEQ
+input bool ShowLevelPrices = false;           // Add the price after the abbreviation
+input color DayLevelColor = clrDodgerBlue;
+input color WeekLevelColor = clrOrchid;
+
+input group "Alerts"
+input bool EnableAlerts = true;               // Master switch for all alerts
+input bool AlertOnLevels = true;              // Alert when price touches PDH, PDL, PWH, PWL
+input bool AlertOnSessionTimes = true;        // Alert when a session line time is reached
+input bool AlertOncePerLevel = true;         // One alert per level until a new day / week
+input int AlertCooldownSeconds = 300;         // Minimum seconds between alerts for the same level
+input int AlertTolerancePoints = 10;          // How close to the line counts as a touch
+input bool AlertPopup = true;                 // Pop-up alert in MT5
+input bool AlertSound = true;                 // Play a sound
+input int SoundRepeatCount = 3;               // Times each alert sound plays
+input int SoundGapSeconds = 5;                // Pause between repeats
+input int DefaultClipSeconds = 4;             // Assumed length if it cannot be read
+input string AlertSoundFile = "alert.wav";    // Default sound (MQL5\\Sounds)
+input string SoundPDH = "pdh_alert.wav";      // PDH sound
+input string SoundPDL = "pdl_alert.wav";      // PDL sound
+input string SoundPWH = "pwh_alert.wav";      // PWH sound
+input string SoundPWL = "pwl_alert.wav";      // PWL sound
+input bool UseSessionVoices = true;           // Spoken clip for each session time
+input bool TestVoiceOnStart = false;          // Fire a test PDH alert when attached
+input bool AlertPush = false;                 // Push notification to the MT5 phone app
+input bool AlertEmail = false;                // Email alert
+
+//--------------------------- CONSTANTS -------------------------------
+
+#define SESSION_PREFIX   "WTT_SES_"
+#define LEVEL_PREFIX     "WTT_LVL_"
+#define EAT_UTC_OFFSET   (3 * 3600)
+#define SESSION_COUNT    7
+
+long LastSessionDrawKey = -1;
+
+// Session names at the top of the chart
+string TopName[];
+int    TopOffset[];   // pixels from the top
+
+// Level index: 0 = PDH, 1 = PDL, 2 = PWH, 3 = PWL
+string LevelKeys[4]  = {"PDH", "PDL", "PWH", "PWL"};
+string LevelNames[4] = {"Previous Day High", "Previous Day Low",
+                        "Previous Week High", "Previous Week Low"};
+double LevelPrice[4] = {0.0, 0.0, 0.0, 0.0};
+bool   LevelActive[4] = {false, false, false, false};
+datetime LastLevelAlert[4] = {0, 0, 0, 0};
+
+datetime SessionEventTime[];
+string   SessionEventText[];
+string   SessionEventSound[];
+datetime AlertedSessionTimes[];
+
+string SoundQueue[];
+string CurrentSound = "";
+int    PlaysLeft = 0;
+ulong  NextPlayMs = 0;
+
+void SetAlertLevel(int index, double price)
+{
+   LevelPrice[index] = price;
+   LevelActive[index] = (price > 0.0);
+}
+
+void AddSessionEvent(datetime eventTime, string text, string soundFile)
+{
+   int n = ArraySize(SessionEventTime);
+   ArrayResize(SessionEventTime, n + 1);
+   ArrayResize(SessionEventText, n + 1);
+   ArrayResize(SessionEventSound, n + 1);
+   SessionEventTime[n] = eventTime;
+   SessionEventText[n] = text;
+   SessionEventSound[n] = soundFile;
+}
+
+//--------------------------- SESSION DEFINITIONS ---------------------
+
+void GetSessionDef(int index, int &hour, int &minute, string &label,
+                   color &lineColor, bool &shiftWithDST,
+                   int &firstDow, int &lastDow)
+{
+   hour = 0;
+   minute = 0;
+   label = "";
+   lineColor = clrSilver;
+   shiftWithDST = true;
+   firstDow = 1;
+   lastDow = 5;
+
+   switch(index)
+   {
+      case 0: hour = 3;  label = "Tokyo opens";  lineColor = clrWhite; shiftWithDST = false; break;
+      case 1: hour = 11; label = "London opens"; lineColor = clrOrangeRed; break;
+      case 2: hour = 12; label = "Tokyo closes"; lineColor = clrWhite; shiftWithDST = false; break;
+      case 3: hour = 16; label = "New York opens / overlap begins"; lineColor = clrLimeGreen; break;
+      case 4: hour = 17; minute = 30; label = "US stock market opens"; lineColor = clrLimeGreen; break;
+      case 5: hour = 20; label = "London closes / overlap ends"; lineColor = clrOrangeRed; break;
+      case 6:
+         hour = 1;
+         label = "New York closes";
+         lineColor = clrLimeGreen;
+         firstDow = 2;   // Tuesday 01:00 closes Monday
+         lastDow = 6;    // Saturday 01:00 closes Friday
+         break;
+   }
+}
+
+string SessionSoundFile(int index)
+{
+   switch(index)
+   {
+      case 0: return "sess_tokyo_open.wav";
+      case 1: return "sess_london_open.wav";
+      case 2: return "sess_tokyo_close.wav";
+      case 3: return "sess_ny_open.wav";
+      case 4: return "sess_us_stock_open.wav";
+      case 5: return "sess_london_close.wav";
+      case 6: return "sess_ny_close.wav";
+   }
+   return "";
+}
+
+string SessionAbbrev(int index)
+{
+   switch(index)
+   {
+      case 0: return "AO";
+      case 1: return "LO";
+      case 2: return "AC";
+      case 3: return "NYO";
+      case 4: return "USO";
+      case 5: return "LC";
+      case 6: return "NYC";
+   }
+   return "";
+}
+
+//--------------------------- TIME CONVERSION -------------------------
+
+long ServerUtcOffsetSeconds()
+{
+   if(!UseAutoServerOffset)
+      return (long)ManualServerUtcOffsetHours * 3600;
+
+   long diff = (long)TimeTradeServer() - (long)TimeGMT();
+   return (long)(MathRound((double)diff / 900.0) * 900.0);
+}
+
+//--------------------------- TOP LABELS ------------------------------
+
+string SessionTitle(int i)
+{
+   string full[]  = {"ASIA OPEN","LDN OPEN","ASIA CLOSE","NY OPEN","US STOCKS","LDN CLOSE","NY CLOSE"};
+   return (PeriodSeconds(_Period) > 300) ? SessionAbbrev(i) : full[i];
+}
+
+void AddTopLabel(string name, datetime t, string text, color c, int offset)
+{
+   ObjectCreate(0, name, OBJ_TEXT, 0, t, ChartGetDouble(0, CHART_PRICE_MAX));
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetString(0, name, OBJPROP_FONT, "Arial Bold");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);      // candles draw over it
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+
+   int n = ArraySize(TopName);
+   ArrayResize(TopName, n + 1);
+   ArrayResize(TopOffset, n + 1);
+   TopName[n] = name;
+   TopOffset[n] = offset;
+}
+
+// Keep the names pinned to the top when the price scale changes
+void PlaceTopLabels()
+{
+   double hi = ChartGetDouble(0, CHART_PRICE_MAX);
+   double lo = ChartGetDouble(0, CHART_PRICE_MIN);
+   long height = ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   if(height <= 0 || hi <= lo)
+      return;
+
+   double perPixel = (hi - lo) / (double)height;
+   for(int i = 0; i < ArraySize(TopName); i++)
+      ObjectSetDouble(0, TopName[i], OBJPROP_PRICE, hi - perPixel * TopOffset[i]);
+
+   ChartRedraw(0);
+}
+
+//--------------------------- SUMMER TIME -----------------------------
+
+datetime SundayOfMonth(int year, int month, int nth)   // nth = 0 means last Sunday
+{
+   MqlDateTime d;
+   ZeroMemory(d);
+   d.year = year; d.mon = month; d.day = 1;
+   datetime first = StructToTime(d);
+   TimeToStruct(first, d);
+   int day = 1 + (7 - d.day_of_week) % 7;
+   day += (nth > 0) ? (nth - 1) * 7 : 0;
+   if(nth == 0)
+      while(day + 7 <= 31) day += 7;   // used for March and October (31 days)
+   return first + (day - 1) * 86400;
+}
+
+bool IsUsSummer(long day)
+{
+   MqlDateTime d;
+   TimeToStruct((datetime)day, d);
+   return day >= (long)SundayOfMonth(d.year, 3, 2) && day < (long)SundayOfMonth(d.year, 11, 1);
+}
+
+bool IsUkSummer(long day)
+{
+   MqlDateTime d;
+   TimeToStruct((datetime)day, d);
+   return day >= (long)SundayOfMonth(d.year, 3, 0) && day < (long)SundayOfMonth(d.year, 10, 0);
+}
+
+int ServerSummer(long day)
+{
+   if(ServerClockRule == SERVER_DST_US)     return IsUsSummer(day) ? 1 : 0;
+   if(ServerClockRule == SERVER_DST_EUROPE) return IsUkSummer(day) ? 1 : 0;
+   return 0;
+}
+
+// Broker offset that applied on a given date
+long ServerOffsetOn(long day)
+{
+   long today = (long)TimeGMT() + EAT_UTC_OFFSET;
+   return ServerUtcOffsetSeconds() + (ServerSummer(day) - ServerSummer(today)) * 3600;
+}
+
+//--------------------------- SESSION LINES ---------------------------
+
+void DrawSessionDay(string prefix, long dayStart, bool visible, bool addEvents)
+{
+   MqlDateTime dt;
+   TimeToStruct((datetime)dayStart, dt);
+   long serverOffset = ServerOffsetOn(dayStart);
+
+   for(int i = 0; i < SESSION_COUNT; i++)
+   {
+      int hour, minute, firstDow, lastDow;
+      string label;
+      color lineColor;
+      bool shiftWithDST;
+
+      GetSessionDef(i, hour, minute, label, lineColor, shiftWithDST, firstDow, lastDow);
+
+      if(dt.day_of_week < firstDow || dt.day_of_week > lastDow)
+         continue;
+
+      // London follows UK summer time; New York follows US summer time
+      int shiftHours = 0;
+      if(shiftWithDST)
+      {
+         bool summer = (i == 1 || i == 5) ? IsUkSummer(dayStart) : IsUsSummer(dayStart);
+         shiftHours = summer ? -1 : 0;
+      }
+
+      long eatEvent = dayStart + (long)hour * 3600 + (long)minute * 60 + (long)shiftHours * 3600;
+      long serverEvent = eatEvent - EAT_UTC_OFFSET + serverOffset;
+
+      int minutesOfDay = hour * 60 + minute + shiftHours * 60;
+      minutesOfDay = ((minutesOfDay % 1440) + 1440) % 1440;
+      string text = StringFormat("%02d:%02d %s", minutesOfDay / 60, minutesOfDay % 60, label);
+
+      if(visible)
+      {
+         string id = IntegerToString(dayStart / 86400) + "_" + IntegerToString(i);
+         string name = prefix + id;
+
+         ObjectCreate(0, name, OBJ_VLINE, 0, (datetime)serverEvent, 0);
+         ObjectSetInteger(0, name, OBJPROP_COLOR, lineColor);
+         ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DOT);
+         ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(0, name, OBJPROP_BACK, true);
+         ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+         ObjectSetString(0, name, OBJPROP_TOOLTIP, text);
+
+         if(ShowSessionLabels)
+         {
+            int row = (i == 2 || i == 4 || i == 6) ? 1 : 0;
+            int top = 6 + row * 32;
+            AddTopLabel(prefix + "T" + id + "_N", (datetime)serverEvent, " " + SessionTitle(i), lineColor, top);
+            if(PeriodSeconds(_Period) <= 300)
+               AddTopLabel(prefix + "T" + id + "_H", (datetime)serverEvent, " " + StringSubstr(text, 0, 5), lineColor, top + 14);
+         }
+      }
+
+      if(addEvents)
+         AddSessionEvent((datetime)serverEvent, text, SessionSoundFile(i));
+   }
+}
+
+//--------------------------- HISTORY ---------------------------------
+
+#define HISTORY_PREFIX "WTT_HIS_"
+#define BUTTON_NAME    "WTT_BTN"
+
+string HistoryKey = "";
+int    BaseTopCount = 0;
+
+string HistoryFlag() { return "WTT_HISON_" + IntegerToString(ChartID()); }
+bool HistoryOn()     { return GlobalVariableCheck(HistoryFlag()) && GlobalVariableGet(HistoryFlag()) > 0; }
+
+void DrawButton(string caption)
+{
+   if(PeriodSeconds(_Period) > 3600)
+   {
+      ObjectDelete(0, BUTTON_NAME);
+      return;
+   }
+   if(ObjectFind(0, BUTTON_NAME) < 0)
+      ObjectCreate(0, BUTTON_NAME, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_CORNER, CORNER_LEFT_LOWER);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_XDISTANCE, 10);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_YDISTANCE, 40);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_XSIZE, 130);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_YSIZE, 24);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_BGCOLOR, clrDimGray);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, BUTTON_NAME, OBJPROP_STATE, false);
+   ObjectSetString(0, BUTTON_NAME, OBJPROP_TEXT, caption);
+}
+
+void HistoryLine(string key, datetime t1, datetime t2, double price,
+                 color c, ENUM_LINE_STYLE style, int width)
+{
+   if(price <= 0.0)
+      return;
+   string name = HISTORY_PREFIX + key + IntegerToString((long)t1);
+   ObjectCreate(0, name, OBJ_TREND, 0, t1, price, t2, price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+   ObjectSetString(0, name, OBJPROP_TOOLTIP, key + " " + DoubleToString(price, _Digits));
+
+   string tag = name + "_TXT";
+   ObjectCreate(0, tag, OBJ_TEXT, 0, t1, price);
+   ObjectSetString(0, tag, OBJPROP_TEXT, key);
+   ObjectSetInteger(0, tag, OBJPROP_FONTSIZE, 8);
+   ObjectSetInteger(0, tag, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, tag, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+   ObjectSetInteger(0, tag, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, tag, OBJPROP_HIDDEN, true);
+}
+
+// Past levels for every day or week on screen (current one is drawn separately)
+void HistoryLevels(ENUM_TIMEFRAMES tf, datetime from, datetime to, long span,
+                   string hi, string lo, string mid, color c,
+                   ENUM_LINE_STYLE style, int width)
+{
+   int oldest = iBarShift(_Symbol, tf, from);
+   int newest = MathMax(1, iBarShift(_Symbol, tf, to));
+   for(int i = oldest; i >= newest; i--)
+   {
+      datetime t1 = iTime(_Symbol, tf, i);
+      double h = iHigh(_Symbol, tf, i + 1);
+      double l = iLow(_Symbol, tf, i + 1);
+      if(t1 <= 0 || h <= 0.0 || l <= 0.0)
+         continue;
+      datetime t2 = t1 + (datetime)span;
+      HistoryLine(hi, t1, t2, h, c, style, width);
+      HistoryLine(lo, t1, t2, l, c, style, width);
+      if(ShowMidpoints)
+         HistoryLine(mid, t1, t2, (h + l) / 2.0, c, STYLE_DOT, 1);
+   }
+}
+
+// Draws only what is on screen, so a year of history stays light
+void DrawHistory()
+{
+   bool on = HistoryOn() && PeriodSeconds(_Period) <= 3600;
+   datetime from = 0, to = 0;
+   string key = "off";
+
+   if(on)
+   {
+      int first = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+      int shown = (int)ChartGetInteger(0, CHART_VISIBLE_BARS);
+      from = iTime(_Symbol, _Period, first);
+      to = iTime(_Symbol, _Period, MathMax(0, first - shown));
+      key = IntegerToString((long)from / 86400) + "_" + IntegerToString((long)to / 86400);
+   }
+
+   if(key == HistoryKey)
+      return;
+   HistoryKey = key;
+
+   ObjectsDeleteAll(0, HISTORY_PREFIX);
+   ArrayResize(TopName, BaseTopCount);
+   ArrayResize(TopOffset, BaseTopCount);
+
+   bool tooWide = on && (to - from) / 86400 > HistoryMaxDaysOnScreen;
+   DrawButton(!on ? "SHOW HISTORY" : (tooWide ? "HIDE (ZOOM IN)" : "HIDE HISTORY"));
+
+   if(on && !tooWide && from > 0)
+   {
+      long eatNow = (long)TimeGMT() + EAT_UTC_OFFSET;
+      // Days from here on are already drawn by the normal view
+      long cutoff = eatNow - (eatNow % 86400) - (long)MathMax(0, SessionDaysBack) * 86400;
+      long start = (long)from - ((long)from % 86400) - 86400;
+
+      for(long day = start; day <= (long)to + 86400 && day < cutoff; day += 86400)
+      {
+         DrawSessionDay(HISTORY_PREFIX, day, ShowSessionLines, false);
+      }
+
+      int oldestDay = iBarShift(_Symbol, PERIOD_D1, from);
+      int newestDay = MathMax(MathMax(0, SessionDaysBack) + 1, iBarShift(_Symbol, PERIOD_D1, to));
+      for(int d = oldestDay; d >= newestDay; d--)
+         DaySweeps(HISTORY_PREFIX, d, false);
+
+      if(ShowDailyLevels)
+         HistoryLevels(PERIOD_D1, from, to, 86400, "PDH", "PDL", "PDEQ",
+                       DayLevelColor, STYLE_DASH, 1);
+      if(ShowWeeklyLevels)
+         HistoryLevels(PERIOD_W1, from, to, 7 * 86400, "PWH", "PWL", "PWEQ",
+                       WeekLevelColor, STYLE_SOLID, 2);
+   }
+
+   PlaceTopLabels();
+   ChartRedraw(0);
+}
+
+void DrawSessionLines()
+{
+   ObjectsDeleteAll(0, SESSION_PREFIX);
+   ArrayResize(SessionEventTime, 0);
+   ArrayResize(SessionEventText, 0);
+   ArrayResize(SessionEventSound, 0);
+   ArrayResize(TopName, 0);
+   ArrayResize(TopOffset, 0);
+
+   ChartSetInteger(0, CHART_SHOW_OBJECT_DESCR, false);
+   ChartSetInteger(0, CHART_FOREGROUND, false);
+
+   bool visible = ShowSessionLines && PeriodSeconds(_Period) <= 3600;
+
+   long eatNow = (long)TimeGMT() + EAT_UTC_OFFSET;
+   long todayStart = eatNow - (eatNow % 86400);
+   LastSessionDrawKey = eatNow / 86400;
+
+   for(int d = -MathMax(0, SessionDaysBack); d <= MathMax(0, SessionDaysAhead); d++)
+      DrawSessionDay(SESSION_PREFIX, todayStart + (long)d * 86400, visible, true);
+
+   BaseTopCount = ArraySize(TopName);
+   HistoryKey = "";
+   DrawHistory();
+
+   PlaceTopLabels();
+   ChartRedraw(0);
+}
+
+//--------------------------- LEVELS ----------------------------------
+
+void RemoveLevel(string key)
+{
+   ObjectDelete(0, LEVEL_PREFIX + key);
+   ObjectDelete(0, LEVEL_PREFIX + key + "_TXT");
+}
+
+void DrawLevelLine(string key, string title, double price,
+                   datetime time1, datetime time2,
+                   color lineColor, ENUM_LINE_STYLE style, int width)
+{
+   if(price <= 0.0 || time1 <= 0)
+   {
+      RemoveLevel(key);
+      return;
+   }
+
+   string lineName = LEVEL_PREFIX + key;
+   string textName = LEVEL_PREFIX + key + "_TXT";
+   string text = key;
+   if(ShowLevelPrices)
+      text += " " + DoubleToString(price, _Digits);
+   string tip = key + " " + title + " " + DoubleToString(price, _Digits);
+
+   if(ObjectFind(0, lineName) < 0)
+      ObjectCreate(0, lineName, OBJ_TREND, 0, time1, price, time2, price);
+
+   ObjectMove(0, lineName, 0, time1, price);
+   ObjectMove(0, lineName, 1, time2, price);
+   ObjectSetInteger(0, lineName, OBJPROP_COLOR, lineColor);
+   ObjectSetInteger(0, lineName, OBJPROP_STYLE, style);
+   ObjectSetInteger(0, lineName, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, lineName, OBJPROP_RAY_RIGHT, false);
+   ObjectSetInteger(0, lineName, OBJPROP_RAY_LEFT, false);
+   ObjectSetInteger(0, lineName, OBJPROP_BACK, true);
+   ObjectSetInteger(0, lineName, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, lineName, OBJPROP_HIDDEN, true);
+   ObjectSetString(0, lineName, OBJPROP_TOOLTIP, tip);
+
+   if(ObjectFind(0, textName) < 0)
+      ObjectCreate(0, textName, OBJ_TEXT, 0, time1, price);
+
+   ObjectMove(0, textName, 0, time1, price);
+   ObjectSetString(0, textName, OBJPROP_TEXT, text);
+   ObjectSetString(0, textName, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, textName, OBJPROP_FONTSIZE, 8);
+   ObjectSetInteger(0, textName, OBJPROP_COLOR, lineColor);
+   ObjectSetInteger(0, textName, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+   ObjectSetInteger(0, textName, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, textName, OBJPROP_HIDDEN, true);
+}
+
+void DrawLevels()
+{
+   double pdh = 0.0, pdl = 0.0, pwh = 0.0, pwl = 0.0;
+
+   if(ShowDailyLevels)
+   {
+      datetime dayStart = iTime(_Symbol, PERIOD_D1, 0);
+      pdh = iHigh(_Symbol, PERIOD_D1, 1);
+      pdl = iLow(_Symbol, PERIOD_D1, 1);
+
+      DrawLevelLine("PDH", "Previous Day High", pdh, dayStart, dayStart + 86400,
+                    DayLevelColor, STYLE_DASH, 1);
+      DrawLevelLine("PDL", "Previous Day Low", pdl, dayStart, dayStart + 86400,
+                    DayLevelColor, STYLE_DASH, 1);
+
+      if(ShowMidpoints && pdh > 0.0 && pdl > 0.0)
+         DrawLevelLine("PDEQ", "Previous Day Midpoint", (pdh + pdl) / 2.0,
+                       dayStart, dayStart + 86400, DayLevelColor, STYLE_DOT, 1);
+      else
+         RemoveLevel("PDEQ");
+   }
+   else
+   {
+      RemoveLevel("PDH");
+      RemoveLevel("PDL");
+      RemoveLevel("PDEQ");
+   }
+
+   if(ShowWeeklyLevels)
+   {
+      datetime weekStart = iTime(_Symbol, PERIOD_W1, 0);
+      pwh = iHigh(_Symbol, PERIOD_W1, 1);
+      pwl = iLow(_Symbol, PERIOD_W1, 1);
+
+      DrawLevelLine("PWH", "Previous Week High", pwh, weekStart,
+                    weekStart + 7 * 86400, WeekLevelColor, STYLE_SOLID, 2);
+      DrawLevelLine("PWL", "Previous Week Low", pwl, weekStart,
+                    weekStart + 7 * 86400, WeekLevelColor, STYLE_SOLID, 2);
+
+      if(ShowMidpoints && pwh > 0.0 && pwl > 0.0)
+         DrawLevelLine("PWEQ", "Previous Week Midpoint", (pwh + pwl) / 2.0,
+                       weekStart, weekStart + 7 * 86400,
+                       WeekLevelColor, STYLE_DOT, 2);
+      else
+         RemoveLevel("PWEQ");
+   }
+   else
+   {
+      RemoveLevel("PWH");
+      RemoveLevel("PWL");
+      RemoveLevel("PWEQ");
+   }
+
+   SetAlertLevel(0, pdh);
+   SetAlertLevel(1, pdl);
+   SetAlertLevel(2, pwh);
+   SetAlertLevel(3, pwl);
+
+   ChartRedraw(0);
+}
+
+//--------------------------- SOUND -----------------------------------
+
+// Prefer a clip in MQL5\Files, else fall back to MQL5\Sounds
+string FromFiles(string file)
+{
+   if(file != "" && FileIsExist(file))
+      return "\\Files\\" + file;
+   return file;
+}
+
+// Map broker symbol names (suffixes, aliases) to clip names
+string InstrumentKey()
+{
+   string s = _Symbol;
+   StringToUpper(s);
+   string alias[] = {"XAU","GOLD","NAS100","US100","USTEC","NDX","US30","DJ30","WS30",
+                     "GER40","DE40","GER30","DE30","JP225","JPN225","NI225",
+                     "EURUSD","USDJPY","GBPUSD","USDCHF","BTC"};
+   string key[]   = {"XAUUSD","XAUUSD","NAS100","NAS100","NAS100","NAS100","US30","US30","US30",
+                     "GER40","GER40","GER40","GER40","JP225","JP225","JP225",
+                     "EURUSD","USDJPY","GBPUSD","USDCHF","BTCUSD"};
+   for(int i = 0; i < ArraySize(alias); i++)
+      if(StringFind(s, alias[i]) >= 0)
+         return key[i];
+   return _Symbol;
+}
+
+// Instrument clip first, e.g. XAUUSD_pdh_alert.wav
+string LevelSoundFile(int index)
+{
+   string base = "";
+   switch(index)
+   {
+      case 0: base = SoundPDH; break;
+      case 1: base = SoundPDL; break;
+      case 2: base = SoundPWH; break;
+      case 3: base = SoundPWL; break;
+   }
+
+   string own = InstrumentKey() + "_" + base;
+   if(base != "" && FileIsExist(own))
+      return "\\Files\\" + own;
+
+   return FromFiles(base);
+}
+
+int ClipLengthMs(string file)
+{
+   // Read the real length of WAV files kept in MQL5\Files
+   if(StringFind(file, "\\Files\\") == 0)
+   {
+      int h = FileOpen(StringSubstr(file, 7), FILE_READ | FILE_BIN | FILE_SHARE_READ);
+      if(h != INVALID_HANDLE)
+      {
+         ulong size = FileSize(h);
+         FileSeek(h, 28, SEEK_SET);
+         int rate = FileReadInteger(h, INT_VALUE);   // bytes per second
+         FileClose(h);
+         if(rate > 0 && size > 44)
+            return (int)((size - 44) * 1000 / rate);
+      }
+   }
+
+   if(file == "pdh_alert.wav")          return 4100;
+   if(file == "pdl_alert.wav")          return 4500;
+   if(file == "pwh_alert.wav")          return 4650;
+   if(file == "pwl_alert.wav")          return 4650;
+   if(file == "sess_tokyo_open.wav")    return 3800;
+   if(file == "sess_london_open.wav")   return 3650;
+   if(file == "sess_tokyo_close.wav")   return 3900;
+   if(file == "sess_ny_open.wav")       return 5750;
+   if(file == "sess_us_stock_open.wav") return 4750;
+   if(file == "sess_london_close.wav")  return 5450;
+   if(file == "sess_ny_close.wav")      return 4000;
+
+   return MathMax(1, DefaultClipSeconds) * 1000;
+}
+
+void QueueSound(string file)
+{
+   int n = ArraySize(SoundQueue);
+   ArrayResize(SoundQueue, n + 1);
+   SoundQueue[n] = file;
+}
+
+// Only one chart may speak at a time
+bool ClaimSpeaker(string file)
+{
+   string name = "WTT_BUSY";
+   GlobalVariableTemp(name);
+   double until = GlobalVariableGet(name);
+   double now = (double)GetTickCount64();
+   if(now < until)
+      return false;
+
+   int repeats = MathMax(1, SoundRepeatCount);
+   double total = (double)repeats * ClipLengthMs(file) +
+                  (repeats - 1) * MathMax(0, SoundGapSeconds) * 1000;
+   return GlobalVariableSetOnCondition(name, now + total, until);
+}
+
+void ServiceSoundQueue()
+{
+   ulong now = GetTickCount64();
+
+   if(CurrentSound == "")
+   {
+      int n = ArraySize(SoundQueue);
+      if(n == 0)
+         return;
+
+      if(!ClaimSpeaker(SoundQueue[0]))
+         return;   // another chart is speaking
+
+      CurrentSound = SoundQueue[0];
+      for(int i = 1; i < n; i++)
+         SoundQueue[i - 1] = SoundQueue[i];
+      ArrayResize(SoundQueue, n - 1);
+
+      PlaysLeft = MathMax(1, SoundRepeatCount);
+      NextPlayMs = now;
+   }
+
+   if(now < NextPlayMs)
+      return;
+
+   if(PlaysLeft > 0)
+   {
+      PlaySound(CurrentSound);
+      PlaysLeft--;
+      NextPlayMs = now + (ulong)ClipLengthMs(CurrentSound);
+      if(PlaysLeft > 0)
+         NextPlayMs += (ulong)(MathMax(0, SoundGapSeconds) * 1000);
+   }
+   else
+      CurrentSound = "";
+}
+
+//--------------------------- ALERTS ----------------------------------
+
+void SendWttAlert(string message, string soundFile = "")
+{
+   string full = "Wahome Trading Toolkit: " + message;
+   string file = (soundFile != "") ? soundFile : AlertSoundFile;
+
+   Print(full, " [sound: ", file, "]");
+
+   if(AlertPopup)
+      Alert(full);
+
+   if(AlertSound)
+   {
+      QueueSound(file);
+      ServiceSoundQueue();
+   }
+
+   if(AlertPush)
+      SendNotification(full);
+
+   if(AlertEmail)
+      SendMail("Wahome Trading Toolkit Alert", full);
+}
+
+void CheckLevelAlerts()
+{
+   if(!EnableAlerts || !AlertOnLevels)
+      return;
+
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick) || tick.bid <= 0.0)
+      return;
+
+   static datetime levelsDay = 0;
+   datetime today = iTime(_Symbol, PERIOD_D1, 0);
+   if(today != levelsDay)
+   {
+      levelsDay = today;
+      DrawLevels();
+   }
+
+   double price = tick.bid;
+   static double previousPrice = 0.0;
+   double tolerance = AlertTolerancePoints * _Point;
+
+   for(int i = 0; i < 4; i++)
+   {
+      if(!LevelActive[i])
+         continue;
+
+      double level = LevelPrice[i];
+      bool touched = (MathAbs(price - level) <= tolerance);
+
+      if(!touched && previousPrice > 0.0)
+         touched = (previousPrice < level && price >= level) ||
+                   (previousPrice > level && price <= level);
+
+      if(!touched)
+         continue;
+
+      datetime now = TimeCurrent();
+
+      if(AlertOncePerLevel)
+      {
+         // Day levels (0,1) reset daily, week levels (2,3) reset weekly.
+         // Stored in the terminal, so restarts and timeframe changes don't repeat it.
+         datetime period = iTime(_Symbol, i < 2 ? PERIOD_D1 : PERIOD_W1, 0);
+         string hit = "WTT_HIT_" + _Symbol + "_" + LevelKeys[i];
+
+         if(GlobalVariableCheck(hit) && GlobalVariableGet(hit) == (double)period)
+            continue;
+
+         GlobalVariableSet(hit, (double)period);
+      }
+      else if(LastLevelAlert[i] != 0 && (now - LastLevelAlert[i]) < AlertCooldownSeconds)
+         continue;
+
+      LastLevelAlert[i] = now;
+
+      SendWttAlert(_Symbol + ": price touched " + LevelKeys[i] + " " +
+                   LevelNames[i] + " at " + DoubleToString(level, _Digits),
+                   LevelSoundFile(i));
+   }
+
+   previousPrice = price;
+}
+
+bool SessionAlreadyAlerted(datetime eventTime)
+{
+   for(int i = 0; i < ArraySize(AlertedSessionTimes); i++)
+      if(AlertedSessionTimes[i] == eventTime)
+         return true;
+   return false;
+}
+
+void CheckSessionAlerts()
+{
+   if(!EnableAlerts || !AlertOnSessionTimes)
+      return;
+
+   datetime now = TimeTradeServer();
+
+   for(int i = 0; i < ArraySize(SessionEventTime); i++)
+   {
+      datetime eventTime = SessionEventTime[i];
+
+      if(eventTime > now || now - eventTime > 120)
+         continue;
+
+      if(SessionAlreadyAlerted(eventTime))
+         continue;
+
+      int count = ArraySize(AlertedSessionTimes);
+      ArrayResize(AlertedSessionTimes, count + 1);
+      AlertedSessionTimes[count] = eventTime;
+
+      // First chart to get here announces it for all charts
+      string g = "WTT_SESSION_LAST";
+      GlobalVariableTemp(g);
+      double prev = GlobalVariableGet(g);
+      if(prev == (double)eventTime ||
+         !GlobalVariableSetOnCondition(g, (double)eventTime, prev))
+         continue;
+
+      SendWttAlert("SESSION: " + SessionEventText[i],
+                   UseSessionVoices ? FromFiles(SessionEventSound[i]) : "");
+   }
+}
+
+//--------------------------- CHART MARKS -----------------------------
+
+#define DAY_PREFIX  "WTT_DAY_"
+#define MS_PREFIX   "WTT_MS_"
+#define MS_BUTTON   "WTT_BTN_MS"
+
+void PlainObject(string name)
+{
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+}
+
+void SmallText(string name, datetime t, double price, string text, color c, ENUM_ANCHOR_POINT anchor)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_TEXT, 0, t, price);
+   ObjectMove(0, name, 0, t, price);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetString(0, name, OBJPROP_FONT, "Arial Bold");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 8);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, anchor);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+}
+
+//--------------------------- LIQUIDITY SWEEPS ------------------------
+
+void SweepAlert(bool isHigh, datetime day)
+{
+   string level = isHigh ? "PDH" : "PDL";
+   string g = "WTT_SWP_" + _Symbol + "_" + level;
+   if(GlobalVariableCheck(g) && GlobalVariableGet(g) == (double)day)
+      return;
+   GlobalVariableSet(g, (double)day);
+
+   string base = isHigh ? "pdh_sweep.wav" : "pdl_sweep.wav";
+   string own = InstrumentKey() + "_" + base;
+   SendWttAlert(_Symbol + ": M15 liquidity sweep of " + level,
+                FileIsExist(own) ? "\\Files\\" + own : FromFiles(base));
+}
+
+// d = daily bar index (0 = today). First sweep of each level only.
+void DaySweeps(string prefix, int d, bool alert)
+{
+   if(!ShowSweeps)
+      return;
+
+   datetime day = iTime(_Symbol, PERIOD_D1, d);
+   double pdh = iHigh(_Symbol, PERIOD_D1, d + 1);
+   double pdl = iLow(_Symbol, PERIOD_D1, d + 1);
+   if(day <= 0 || pdh <= 0.0 || pdl <= 0.0)
+      return;
+
+   MqlRates r[];
+   int n = CopyRates(_Symbol, PERIOD_M15, day, day + 86399, r);
+   bool doneHigh = false, doneLow = false;
+   datetime justClosed = iTime(_Symbol, PERIOD_M15, 1);
+
+   for(int i = 0; i < n; i++)
+   {
+      if(r[i].time + 900 > TimeCurrent())
+         break;   // candle still open
+
+      string id = prefix + "SW" + IntegerToString((long)day);
+      if(!doneHigh && r[i].high > pdh && r[i].close < pdh)
+      {
+         doneHigh = true;
+         SmallText(id + "H", r[i].time, r[i].high, "SP", clrGold, ANCHOR_LOWER);
+         if(alert && SweepVoice && EnableAlerts && r[i].time == justClosed)
+            SweepAlert(true, day);
+      }
+      if(!doneLow && r[i].low < pdl && r[i].close > pdl)
+      {
+         doneLow = true;
+         SmallText(id + "L", r[i].time, r[i].low, "SP", clrGold, ANCHOR_UPPER);
+         if(alert && SweepVoice && EnableAlerts && r[i].time == justClosed)
+            SweepAlert(false, day);
+      }
+   }
+}
+
+// Today and the recent days shown in the normal view
+void DrawRecentDays()
+{
+   long eatNow = (long)TimeGMT() + EAT_UTC_OFFSET;
+   long today = eatNow - (eatNow % 86400);
+
+   for(int d = 0; d <= MathMax(0, SessionDaysBack); d++)
+   {
+      DaySweeps(DAY_PREFIX, d, d == 0);
+   }
+}
+
+//--------------------------- SUGGESTED STRUCTURE ---------------------
+
+string StructureKey = "";
+
+string StructureFlag() { return "WTT_MSON_" + IntegerToString(ChartID()); }
+bool StructureOn()     { return GlobalVariableCheck(StructureFlag()) && GlobalVariableGet(StructureFlag()) > 0; }
+
+string BreakState(string id) { return "WTT_MSS_" + _Symbol + "_" + IntegerToString(PeriodSeconds(_Period)) + "_" + id; }
+
+void StructureButton()
+{
+   if(ObjectFind(0, MS_BUTTON) < 0)
+      ObjectCreate(0, MS_BUTTON, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_CORNER, CORNER_LEFT_LOWER);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_XDISTANCE, 150);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_YDISTANCE, 40);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_XSIZE, 130);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_YSIZE, 24);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_BGCOLOR, clrDimGray);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_STATE, false);
+   ObjectSetString(0, MS_BUTTON, OBJPROP_TEXT, StructureOn() ? "HIDE STRUCTURE" : "SHOW STRUCTURE");
+}
+
+// state: none = suggested, 1 = confirmed, 2 = rejected
+void DrawBreak(string dir, datetime from, datetime to, double price, string label)
+{
+   string id = IntegerToString((long)to) + dir;
+   string key = BreakState(id);
+   int state = GlobalVariableCheck(key) ? (int)GlobalVariableGet(key) : 0;
+   color c = (dir == "U") ? clrAqua : clrSandyBrown;
+
+   if(state != 2)
+   {
+      string line = MS_PREFIX + "B" + id;
+      ObjectCreate(0, line, OBJ_TREND, 0, from, price, to, price);
+      ObjectSetInteger(0, line, OBJPROP_COLOR, c);
+      ObjectSetInteger(0, line, OBJPROP_STYLE, state == 1 ? STYLE_SOLID : STYLE_DASH);
+      ObjectSetInteger(0, line, OBJPROP_WIDTH, 1);
+      ObjectSetInteger(0, line, OBJPROP_RAY_RIGHT, false);
+      PlainObject(line);
+   }
+
+   string text = (state == 2) ? "x" : (state == 1 ? label : label + "?");
+   SmallText(MS_PREFIX + "L_" + id, to, price, text, state == 2 ? clrDimGray : c,
+             dir == "U" ? ANCHOR_RIGHT_LOWER : ANCHOR_RIGHT_UPPER);
+}
+
+void DrawStructure()
+{
+   int first = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+   int shown = (int)ChartGetInteger(0, CHART_VISIBLE_BARS);
+   bool on = StructureOn() && shown <= 1500;
+   string key = on ? IntegerToString(first) + "_" + IntegerToString(shown) + "_" +
+                     IntegerToString((long)iTime(_Symbol, _Period, 0)) : "off";
+   if(key == StructureKey)
+      return;
+   StructureKey = key;
+
+   ObjectsDeleteAll(0, MS_PREFIX);
+   StructureButton();
+   if(!on)
+      return;
+
+   // Closed candles only, oldest first, with extra context to the left
+   int k = MathMax(1, SwingBars);
+   int oldest = first + 100;
+   int newest = MathMax(1, first - shown);
+   MqlRates r[];
+   int n = CopyRates(_Symbol, _Period, newest, oldest - newest + 1, r);
+   if(n < 2 * k + 2)
+      return;
+
+   double swingHigh = 0, swingLow = 0, prevHigh = 0, prevLow = 0;
+   datetime highTime = 0, lowTime = 0;
+   int trend = 0;
+
+   for(int j = 2 * k; j < n; j++)
+   {
+      int i = j - k;   // a swing is only known k candles later
+      bool isHigh = true, isLow = true;
+      for(int x = 1; x <= k; x++)
+      {
+         if(r[i].high <= r[i - x].high || r[i].high < r[i + x].high) isHigh = false;
+         if(r[i].low >= r[i - x].low || r[i].low > r[i + x].low)     isLow = false;
+      }
+
+      if(isHigh)
+      {
+         if(prevHigh > 0)
+            SmallText(MS_PREFIX + "S" + IntegerToString((long)r[i].time) + "H", r[i].time, r[i].high,
+                      r[i].high > prevHigh ? "HH" : "LH", clrSilver, ANCHOR_LOWER);
+         prevHigh = swingHigh = r[i].high;
+         highTime = r[i].time;
+      }
+      if(isLow)
+      {
+         if(prevLow > 0)
+            SmallText(MS_PREFIX + "S" + IntegerToString((long)r[i].time) + "L", r[i].time, r[i].low,
+                      r[i].low > prevLow ? "HL" : "LL", clrSilver, ANCHOR_UPPER);
+         prevLow = swingLow = r[i].low;
+         lowTime = r[i].time;
+      }
+
+      if(swingHigh > 0 && r[j].close > swingHigh)
+      {
+         DrawBreak("U", highTime, r[j].time, swingHigh, trend < 0 ? "CHoCH" : "BOS");
+         trend = 1;
+         swingHigh = 0;
+      }
+      if(swingLow > 0 && r[j].close < swingLow)
+      {
+         DrawBreak("D", lowTime, r[j].time, swingLow, trend > 0 ? "CHoCH" : "BOS");
+         trend = -1;
+         swingLow = 0;
+      }
+   }
+   ChartRedraw(0);
+}
+
+void StructureClick(string name)
+{
+   if(name == MS_BUTTON)
+      GlobalVariableSet(StructureFlag(), StructureOn() ? 0.0 : 1.0);
+   else if(StringFind(name, MS_PREFIX + "L_") == 0)
+   {
+      // suggested -> confirmed -> rejected -> suggested
+      string key = BreakState(StringSubstr(name, StringLen(MS_PREFIX) + 2));
+      int state = GlobalVariableCheck(key) ? (int)GlobalVariableGet(key) : 0;
+      GlobalVariableSet(key, (state + 1) % 3);
+   }
+   else
+      return;
+
+   StructureKey = "";
+   DrawStructure();
+   ChartRedraw(0);
+}
+
+//--------------------------- NEWS ------------------------------------
+
+#define NEWS_PREFIX "WTT_NWS_"
+#define NEWS_W 440
+int NEWS_H = 96;
+
+struct NewsItem
+{
+   ulong    id;
+   datetime time;
+   string   cur;
+   string   name;
+   string   unit;
+   int      stars;
+   int      digits;
+};
+
+NewsItem News[];
+ulong    NewsLoadedMs = 0;
+int      NewsX = -1, NewsY = -1;
+string   NewsKey = "";
+
+// Releases to include even when MT5 ranks them low
+bool IsKeyRelease(string name)
+{
+   string words[] = {"CPI","CONSUMER PRICE","NONFARM","NON-FARM","FOMC","INTEREST RATE",
+                     "GDP","PCE","JOBLESS","UNEMPLOYMENT CLAIMS"};
+   StringToUpper(name);
+   for(int i = 0; i < ArraySize(words); i++)
+      if(StringFind(name, words[i]) >= 0)
+         return true;
+   return false;
+}
+
+void LoadNews()
+{
+   ArrayResize(News, 0);
+   NewsLoadedMs = GetTickCount64();
+   string cur[] = {"USD","JPY"};
+   datetime now = TimeTradeServer();
+
+   for(int c = 0; c < 2; c++)
+   {
+      MqlCalendarValue values[];
+      if(!CalendarValueHistory(values, now - 1800, now + 86400, NULL, cur[c]))
+         continue;
+
+      for(int i = 0; i < ArraySize(values); i++)
+      {
+         MqlCalendarEvent ev;
+         if(!CalendarEventById(values[i].event_id, ev))
+            continue;
+         bool twoStar = (ev.importance == CALENDAR_IMPORTANCE_MODERATE ||
+                         ev.importance == CALENDAR_IMPORTANCE_HIGH);
+         if(!twoStar && !IsKeyRelease(ev.name))
+            continue;
+
+         string unit = (ev.unit == CALENDAR_UNIT_PERCENT) ? "%" : "";
+         if(ev.multiplier == CALENDAR_MULTIPLIER_THOUSANDS) unit += "K";
+         if(ev.multiplier == CALENDAR_MULTIPLIER_MILLIONS)  unit += "M";
+         if(ev.multiplier == CALENDAR_MULTIPLIER_BILLIONS)  unit += "B";
+         if(ev.multiplier == CALENDAR_MULTIPLIER_TRILLIONS) unit += "T";
+
+         int n = ArraySize(News);
+         ArrayResize(News, n + 1);
+         News[n].id = values[i].id;
+         News[n].time = values[i].time;
+         News[n].cur = cur[c];
+         News[n].name = ev.name;
+         News[n].unit = unit;
+         News[n].digits = (int)ev.digits;
+         News[n].stars = (ev.importance == CALENDAR_IMPORTANCE_HIGH) ? 3 :
+                         (ev.importance == CALENDAR_IMPORTANCE_MODERATE ? 2 : 1);
+      }
+   }
+}
+
+// Count candles that would sit under a box at (x, y)
+int CandlesUnder(int x, int y, const int &bx[], const int &top[], const int &bottom[])
+{
+   int hits = 0;
+   for(int i = 0; i < ArraySize(bx); i++)
+      if(bx[i] >= x - 6 && bx[i] <= x + NEWS_W + 6 && bottom[i] >= y - 6 && top[i] <= y + NEWS_H + 6)
+         hits++;
+   return hits;
+}
+
+// Find the emptiest part of the chart, keeping the current spot while it stays clear
+void FindEmptySpace()
+{
+   int width  = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int height = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   double hi = ChartGetDouble(0, CHART_PRICE_MAX);
+   double lo = ChartGetDouble(0, CHART_PRICE_MIN);
+   if(width <= 0 || height <= 0 || hi <= lo)
+      return;
+
+   int first = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+   int shown = (int)ChartGetInteger(0, CHART_VISIBLE_BARS);
+   int bx[], top[], bottom[];
+
+   for(int i = first; i >= MathMax(0, first - shown); i--)
+   {
+      int x, y;
+      if(!ChartTimePriceToXY(0, 0, iTime(_Symbol, _Period, i), hi, x, y))
+         continue;
+      int n = ArraySize(bx);
+      ArrayResize(bx, n + 1);
+      ArrayResize(top, n + 1);
+      ArrayResize(bottom, n + 1);
+      bx[n] = x;
+      top[n] = (int)((hi - iHigh(_Symbol, _Period, i)) / (hi - lo) * height);
+      bottom[n] = (int)((hi - iLow(_Symbol, _Period, i)) / (hi - lo) * height);
+   }
+
+   if(NewsX >= 0 && NewsX + NEWS_W <= width && NewsY + NEWS_H <= height &&
+      CandlesUnder(NewsX, NewsY, bx, top, bottom) == 0)
+      return;
+
+   int best = 1000000;
+   // Start below the session names; search right to left, top to bottom
+   for(int y = 75; y <= MathMax(75, height - NEWS_H - 50); y += 20)
+      for(int x = MathMax(10, width - NEWS_W - 10); x >= 10; x -= 30)
+      {
+         if(x < 270 && y < 120)   // one-click trading panel
+            continue;
+         int hits = CandlesUnder(x, y, bx, top, bottom);
+         if(hits < best)
+         {
+            best = hits;
+            NewsX = x;
+            NewsY = y;
+         }
+      }
+}
+
+void NewsCell(string id, int dx, int dy, string text, color c)
+{
+   string name = NEWS_PREFIX + id;
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, NewsX + dx);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, NewsY + dy);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetString(0, name, OBJPROP_FONT, "Arial Bold");
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
+void NewsBox()
+{
+   string box = NEWS_PREFIX + "BOX";
+   if(ObjectFind(0, box) < 0)
+      ObjectCreate(0, box, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, box, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, box, OBJPROP_XDISTANCE, NewsX);
+   ObjectSetInteger(0, box, OBJPROP_YDISTANCE, NewsY);
+   ObjectSetInteger(0, box, OBJPROP_XSIZE, NEWS_W);
+   ObjectSetInteger(0, box, OBJPROP_YSIZE, NEWS_H);
+   ObjectSetInteger(0, box, OBJPROP_BGCOLOR, C'25,20,35');
+   ObjectSetInteger(0, box, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, box, OBJPROP_COLOR, clrOrangeRed);
+   ObjectSetInteger(0, box, OBJPROP_SELECTABLE, false);
+}
+
+string Num(bool has, double v, int digits, string unit)
+{
+   return has ? DoubleToString(v, digits) + unit : "--";
+}
+
+// Up to four releases that share the same currency and time
+void DrawNewsGroup(int lead, datetime now)
+{
+   int rows[];
+   for(int stars = 3; stars >= 1; stars--)
+      for(int i = 0; i < ArraySize(News) && ArraySize(rows) < 4; i++)
+         if(News[i].stars == stars && News[i].time == News[lead].time && News[i].cur == News[lead].cur)
+         {
+            int n = ArraySize(rows);
+            ArrayResize(rows, n + 1);
+            rows[n] = i;
+         }
+
+   string key = News[lead].cur + IntegerToString((long)News[lead].time) + "_" + IntegerToString(ArraySize(rows));
+   if(key != NewsKey)
+   {
+      ObjectsDeleteAll(0, NEWS_PREFIX);
+      NewsKey = key;
+      NewsX = -1;
+   }
+
+   NEWS_H = 66 + 18 * ArraySize(rows);
+   FindEmptySpace();
+   if(NewsX < 0)
+      return;
+   NewsBox();
+
+   long eat = (long)News[lead].time - ServerUtcOffsetSeconds() + EAT_UTC_OFFSET;
+   MqlDateTime d;
+   TimeToStruct((datetime)eat, d);
+   long left = (long)(News[lead].time - now);
+   string when = (left > 0)
+                 ? StringFormat("%02d:%02d EAT  in %dh %02dm", d.hour, d.min, (int)(left / 3600), (int)((left % 3600) / 60))
+                 : StringFormat("RELEASED %02d:%02d EAT", d.hour, d.min);
+
+   NewsCell("T", 10, 6, News[lead].cur + " NEWS   " + when, clrGold);
+   NewsCell("H1", 10, 26, "Release", clrGray);
+   NewsCell("H2", 250, 26, "Previous", clrGray);
+   NewsCell("H3", 315, 26, "Forecast", clrGray);
+   NewsCell("H4", 380, 26, "Actual", clrGray);
+
+   for(int r = 0; r < ArraySize(rows); r++)
+   {
+      int i = rows[r];
+      int y = 46 + 18 * r;
+      string id = IntegerToString(r);
+      MqlCalendarValue v;
+      if(!CalendarValueById(News[i].id, v))
+         continue;
+
+      string mark = News[i].stars == 3 ? "*** " : (News[i].stars == 2 ? "** " : "* ");
+      NewsCell("N" + id, 10, y, mark + StringSubstr(News[i].name, 0, 30), clrWhite);
+      NewsCell("P" + id, 250, y, Num(v.HasPreviousValue(), v.HasPreviousValue() ? v.GetPreviousValue() : 0, News[i].digits, News[i].unit), clrSilver);
+      NewsCell("F" + id, 315, y, Num(v.HasForecastValue(), v.HasForecastValue() ? v.GetForecastValue() : 0, News[i].digits, News[i].unit), clrSilver);
+      NewsCell("A" + id, 380, y, Num(v.HasActualValue(), v.HasActualValue() ? v.GetActualValue() : 0, News[i].digits, News[i].unit), clrAqua);
+   }
+   NewsCell("S", 10, NEWS_H - 16, "Source: MT5 economic calendar", clrDimGray);
+}
+
+// stage: 120 = two hours, 5 = five minutes, 0 = actual is out
+void NewsVoiceAlert(int i, int stage)
+{
+   string g = "WTT_NW_" + News[i].cur + "_" + IntegerToString((long)News[i].time) + "_" + IntegerToString(stage);
+   if(GlobalVariableCheck(g) || !GlobalVariableTemp(g))
+      return;
+   GlobalVariableSet(g, 1);
+
+   string tag = (stage == 120) ? "2h" : (stage == 5 ? "5m" : "out");
+   string words = (stage == 120) ? " in 2 hours" : (stage == 5 ? " in 5 minutes" : " actual is out");
+   SendWttAlert("NEWS: " + News[i].cur + " " + News[i].name + words,
+                FromFiles("news_" + tag + "_" + News[i].cur + ".wav"));
+}
+
+void SampleNews()
+{
+   NEWS_H = 84;
+   FindEmptySpace();
+   if(NewsX < 0)
+      return;
+   NewsBox();
+   NewsCell("T", 10, 6, "SAMPLE ONLY - not a real release", clrGold);
+   NewsCell("H1", 10, 26, "Release", clrGray);
+   NewsCell("H2", 250, 26, "Previous", clrGray);
+   NewsCell("H3", 315, 26, "Forecast", clrGray);
+   NewsCell("H4", 380, 26, "Actual", clrGray);
+   NewsCell("N0", 10, 46, "*** Sample release", clrWhite);
+   NewsCell("P0", 250, 46, "1.0%", clrSilver);
+   NewsCell("F0", 315, 46, "1.1%", clrSilver);
+   NewsCell("A0", 380, 46, "--", clrAqua);
+}
+
+void UpdateNews()
+{
+   if(TestNewsOnStart)
+   {
+      SampleNews();
+      return;
+   }
+   if(NewsLoadedMs == 0 || GetTickCount64() - NewsLoadedMs > 60000)
+      LoadNews();
+
+   datetime now = TimeTradeServer();
+   int next = -1, done = -1;
+
+   for(int i = 0; i < ArraySize(News); i++)
+   {
+      long left = (long)(News[i].time - now);
+      if(left > 0)
+      {
+         if(next < 0 || News[i].time < News[next].time)
+            next = i;
+      }
+      else if(left > -1800)
+      {
+         if(done < 0 || News[i].time > News[done].time)
+            done = i;
+      }
+
+      if(!EnableAlerts || !NewsVoice)
+         continue;
+      if(left <= 7200 && left > 7080)
+         NewsVoiceAlert(i, 120);
+      if(left <= 300 && left > 180)
+         NewsVoiceAlert(i, 5);
+      if(left <= 0 && left > -1800)
+      {
+         MqlCalendarValue v;
+         if(CalendarValueById(News[i].id, v) && v.HasActualValue())
+            NewsVoiceAlert(i, 0);
+      }
+   }
+
+   // A fresh release stays up for 30 minutes, unless the next one is 5 minutes away
+   int lead = next;
+   if(done >= 0 && (next < 0 || News[next].time - now > 300))
+      lead = done;
+
+   if(ShowNewsPanel && lead >= 0)
+      DrawNewsGroup(lead, now);
+   else
+      ObjectsDeleteAll(0, NEWS_PREFIX);
+}
+
+//--------------------------- EVENTS ----------------------------------
+
+int OnInit()
+{
+   // Kept across timeframe changes, so reset them to force a redraw
+   StructureKey = "";
+   HistoryKey = "";
+
+   DrawSessionLines();
+   DrawLevels();
+   EventSetTimer(1);
+
+   if(TestVoiceOnStart)
+      SendWttAlert("TEST " + _Symbol + " PDH", LevelSoundFile(0));
+
+   NewsLoadedMs = 0;
+   NewsKey = "";
+   UpdateNews();
+   if(TestNewsOnStart)
+      SendWttAlert("TEST news warning", FromFiles("news_5m_USD.wav"));
+
+   DrawRecentDays();
+   DrawStructure();
+
+   Print("Wahome Trading Toolkit initialized. Lines only, no trades.");
+   return INIT_SUCCEEDED;
+}
+
+void OnChartEvent(const int id, const long &lparam,
+                  const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_OBJECT_CLICK)
+      StructureClick(sparam);
+   if(id == CHARTEVENT_CHART_CHANGE)
+      DrawStructure();
+   if(id == CHARTEVENT_OBJECT_CLICK && sparam == BUTTON_NAME)
+   {
+      GlobalVariableSet(HistoryFlag(), HistoryOn() ? 0.0 : 1.0);
+      HistoryKey = "";
+      DrawHistory();
+      ChartRedraw(0);
+   }
+
+   if(id == CHARTEVENT_CHART_CHANGE)
+   {
+      DrawHistory();
+      PlaceTopLabels();
+   }
+}
+
+void OnTick()
+{
+   PlaceTopLabels();
+   CheckLevelAlerts();
+}
+
+void OnTimer()
+{
+   static int seconds = 0;
+
+   ServiceSoundQueue();
+   CheckSessionAlerts();
+   DrawHistory();
+   PlaceTopLabels();
+
+   UpdateNews();
+   DrawStructure();
+   if(seconds % 5 == 0)
+      DrawRecentDays();
+
+   seconds++;
+   if(seconds < 60)
+      return;
+   seconds = 0;
+
+   long eatDayKey = ((long)TimeGMT() + EAT_UTC_OFFSET) / 86400;
+   if(eatDayKey != LastSessionDrawKey)
+      DrawSessionLines();
+
+   DrawLevels();
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   ObjectsDeleteAll(0, SESSION_PREFIX);
+   ObjectsDeleteAll(0, LEVEL_PREFIX);
+   ObjectsDeleteAll(0, HISTORY_PREFIX);
+   ObjectDelete(0, BUTTON_NAME);
+   ObjectsDeleteAll(0, NEWS_PREFIX);
+   ObjectsDeleteAll(0, DAY_PREFIX);
+   ObjectsDeleteAll(0, MS_PREFIX);
+   ObjectDelete(0, MS_BUTTON);
+   ChartRedraw(0);
+   Print("Wahome Trading Toolkit removed.");
+}
+//+------------------------------------------------------------------+
