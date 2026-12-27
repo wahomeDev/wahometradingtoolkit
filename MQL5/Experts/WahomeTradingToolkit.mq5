@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.03"
+#property version   "4.04"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -1336,7 +1336,7 @@ void DrawNewsGroup(int lead, datetime now)
    TimeToStruct((datetime)eat, d);
    long left = (long)(News[lead].time - now);
    string when = (left > 0)
-                 ? StringFormat("%02d:%02d EAT  in %dh %02dm", d.hour, d.min, (int)(left / 3600), (int)((left % 3600) / 60))
+                 ? StringFormat("%02d:%02d EAT   in %02d:%02d:%02d", d.hour, d.min, (int)(left / 3600), (int)((left % 3600) / 60), (int)(left % 60))
                  : StringFormat("RELEASED %02d:%02d EAT", d.hour, d.min);
 
    NewsHeader((News[lead].cur == "USD" ? "US" : "JAPAN") + " NEWS", when);
@@ -1520,6 +1520,7 @@ void OnTimer()
    PlaceTopLabels();
 
    UpdateNews();
+   ChartRedraw(0);   // tick the countdown every second
    DrawStructure();
    if(seconds % 5 == 0)
       DrawRecentDays();
