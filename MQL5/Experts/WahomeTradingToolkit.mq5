@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.00"
+#property version   "4.03"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -15,7 +15,7 @@
 enum ENUM_SERVER_DST { SERVER_DST_NONE, SERVER_DST_US, SERVER_DST_EUROPE };
 
 input group "News warning (MT5 economic calendar)"
-input bool ShowNewsPanel = true;              // US and Japan 2 and 3 star news panel
+input bool ShowNewsPanel = true;              // US and Japan 3 star news panel
 input bool NewsVoice = true;                  // Voice at 2 hours and 5 minutes before
 input bool TestNewsOnStart = false;           // Show a sample panel and play a sample warning
 
@@ -996,7 +996,7 @@ void StructureButton()
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_CORNER, CORNER_LEFT_LOWER);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_XDISTANCE, 150);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_YDISTANCE, 40);
-   ObjectSetInteger(0, MS_BUTTON, OBJPROP_XSIZE, 130);
+   ObjectSetInteger(0, MS_BUTTON, OBJPROP_XSIZE, 160);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_YSIZE, 24);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_BGCOLOR, clrDimGray);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_COLOR, clrWhite);
@@ -1123,7 +1123,7 @@ void StructureClick(string name)
 //--------------------------- NEWS ------------------------------------
 
 #define NEWS_PREFIX "WTT_NWS_"
-#define NEWS_W 440
+#define NEWS_W 470
 int NEWS_H = 96;
 
 struct NewsItem
@@ -1142,27 +1142,22 @@ ulong    NewsLoadedMs = 0;
 int      NewsX = -1, NewsY = -1;
 string   NewsKey = "";
 
-// Releases to include even when MT5 ranks them low
-bool IsKeyRelease(string name)
-{
-   string words[] = {"CPI","CONSUMER PRICE","NONFARM","NON-FARM","FOMC","INTEREST RATE",
-                     "GDP","PCE","JOBLESS","UNEMPLOYMENT CLAIMS"};
-   StringToUpper(name);
-   for(int i = 0; i < ArraySize(words); i++)
-      if(StringFind(name, words[i]) >= 0)
-         return true;
-   return false;
-}
-
 void LoadNews()
 {
    ArrayResize(News, 0);
    NewsLoadedMs = GetTickCount64();
+   // Only news that relates to this chart's instrument
+   string key = InstrumentKey();
    string cur[] = {"USD","JPY"};
    datetime now = TimeTradeServer();
 
    for(int c = 0; c < 2; c++)
    {
+      if(c == 0 && key == "JP225")
+         continue;   // Japan index: Japan news only
+      if(c == 1 && key != "USDJPY" && key != "JP225")
+         continue;   // Japan news only on Japanese instruments
+
       MqlCalendarValue values[];
       if(!CalendarValueHistory(values, now - 1800, now + 86400, NULL, cur[c]))
          continue;
@@ -1172,10 +1167,8 @@ void LoadNews()
          MqlCalendarEvent ev;
          if(!CalendarEventById(values[i].event_id, ev))
             continue;
-         bool twoStar = (ev.importance == CALENDAR_IMPORTANCE_MODERATE ||
-                         ev.importance == CALENDAR_IMPORTANCE_HIGH);
-         if(!twoStar && !IsKeyRelease(ev.name))
-            continue;
+         if(ev.importance != CALENDAR_IMPORTANCE_HIGH)
+            continue;   // 3 star news only
 
          string unit = (ev.unit == CALENDAR_UNIT_PERCENT) ? "%" : "";
          if(ev.multiplier == CALENDAR_MULTIPLIER_THOUSANDS) unit += "K";
@@ -1267,24 +1260,43 @@ void NewsCell(string id, int dx, int dy, string text, color c)
    ObjectSetInteger(0, name, OBJPROP_COLOR, c);
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
-   ObjectSetString(0, name, OBJPROP_FONT, "Arial Bold");
+   ObjectSetString(0, name, OBJPROP_FONT, "Segoe UI Semibold");
    ObjectSetString(0, name, OBJPROP_TEXT, text);
 }
 
+void NewsRect(string id, int dx, int dy, int w, int h, color fill, color edge)
+{
+   string name = NEWS_PREFIX + id;
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, NewsX + dx);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, NewsY + dy);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, fill);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, edge);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+// Card, gold accent stripe and a divider under the column titles
 void NewsBox()
 {
-   string box = NEWS_PREFIX + "BOX";
-   if(ObjectFind(0, box) < 0)
-      ObjectCreate(0, box, OBJ_RECTANGLE_LABEL, 0, 0, 0);
-   ObjectSetInteger(0, box, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-   ObjectSetInteger(0, box, OBJPROP_XDISTANCE, NewsX);
-   ObjectSetInteger(0, box, OBJPROP_YDISTANCE, NewsY);
-   ObjectSetInteger(0, box, OBJPROP_XSIZE, NEWS_W);
-   ObjectSetInteger(0, box, OBJPROP_YSIZE, NEWS_H);
-   ObjectSetInteger(0, box, OBJPROP_BGCOLOR, C'25,20,35');
-   ObjectSetInteger(0, box, OBJPROP_BORDER_TYPE, BORDER_FLAT);
-   ObjectSetInteger(0, box, OBJPROP_COLOR, clrOrangeRed);
-   ObjectSetInteger(0, box, OBJPROP_SELECTABLE, false);
+   NewsRect("BOX", 0, 0, NEWS_W, NEWS_H, C'28,32,48', C'70,78,104');
+   NewsRect("BAR", 0, 0, 6, NEWS_H, C'240,184,90', C'240,184,90');
+   NewsRect("DIV", 18, 58, NEWS_W - 30, 1, C'70,78,104', C'70,78,104');
+}
+
+void NewsHeader(string title, string when)
+{
+   NewsCell("T", 18, 8, title, C'240,184,90');
+   ObjectSetInteger(0, NEWS_PREFIX + "T", OBJPROP_FONTSIZE, 12);
+   NewsCell("W", 160, 12, when, C'244,238,226');
+   NewsCell("H1", 18, 36, "Release", C'150,160,185');
+   NewsCell("H2", 270, 36, "Previous", C'150,160,185');
+   NewsCell("H3", 340, 36, "Forecast", C'150,160,185');
+   NewsCell("H4", 410, 36, "Actual", C'150,160,185');
 }
 
 string Num(bool has, double v, int digits, string unit)
@@ -1313,7 +1325,7 @@ void DrawNewsGroup(int lead, datetime now)
       NewsX = -1;
    }
 
-   NEWS_H = 66 + 18 * ArraySize(rows);
+   NEWS_H = 90 + 22 * ArraySize(rows);
    FindEmptySpace();
    if(NewsX < 0)
       return;
@@ -1327,28 +1339,38 @@ void DrawNewsGroup(int lead, datetime now)
                  ? StringFormat("%02d:%02d EAT  in %dh %02dm", d.hour, d.min, (int)(left / 3600), (int)((left % 3600) / 60))
                  : StringFormat("RELEASED %02d:%02d EAT", d.hour, d.min);
 
-   NewsCell("T", 10, 6, News[lead].cur + " NEWS   " + when, clrGold);
-   NewsCell("H1", 10, 26, "Release", clrGray);
-   NewsCell("H2", 250, 26, "Previous", clrGray);
-   NewsCell("H3", 315, 26, "Forecast", clrGray);
-   NewsCell("H4", 380, 26, "Actual", clrGray);
+   NewsHeader((News[lead].cur == "USD" ? "US" : "JAPAN") + " NEWS", when);
 
    for(int r = 0; r < ArraySize(rows); r++)
    {
       int i = rows[r];
-      int y = 46 + 18 * r;
+      int y = 66 + 22 * r;
       string id = IntegerToString(r);
       MqlCalendarValue v;
       if(!CalendarValueById(News[i].id, v))
          continue;
 
-      string mark = News[i].stars == 3 ? "*** " : (News[i].stars == 2 ? "** " : "* ");
-      NewsCell("N" + id, 10, y, mark + StringSubstr(News[i].name, 0, 30), clrWhite);
-      NewsCell("P" + id, 250, y, Num(v.HasPreviousValue(), v.HasPreviousValue() ? v.GetPreviousValue() : 0, News[i].digits, News[i].unit), clrSilver);
-      NewsCell("F" + id, 315, y, Num(v.HasForecastValue(), v.HasForecastValue() ? v.GetForecastValue() : 0, News[i].digits, News[i].unit), clrSilver);
-      NewsCell("A" + id, 380, y, Num(v.HasActualValue(), v.HasActualValue() ? v.GetActualValue() : 0, News[i].digits, News[i].unit), clrAqua);
+      string star = ShortToString(0x2605);
+      NewsCell("R" + id, 18, y, star + star + star, C'240,184,90');
+      NewsCell("N" + id, 62, y, StringSubstr(News[i].name, 0, 30), C'244,238,226');
+      NewsCell("P" + id, 270, y, Num(v.HasPreviousValue(), v.HasPreviousValue() ? v.GetPreviousValue() : 0, News[i].digits, News[i].unit), clrSilver);
+      NewsCell("F" + id, 340, y, Num(v.HasForecastValue(), v.HasForecastValue() ? v.GetForecastValue() : 0, News[i].digits, News[i].unit), clrSilver);
+      NewsCell("A" + id, 410, y, Num(v.HasActualValue(), v.HasActualValue() ? v.GetActualValue() : 0, News[i].digits, News[i].unit), clrAqua);
+
+      // Actual against previous: green = increase, red = decrease
+      if(v.HasActualValue())
+      {
+         color tone = C'244,238,226';
+         if(v.HasPreviousValue() && v.GetActualValue() > v.GetPreviousValue()) tone = C'110,220,150';
+         if(v.HasPreviousValue() && v.GetActualValue() < v.GetPreviousValue()) tone = C'255,118,108';
+
+         bool fresh = (now - News[i].time) < 60;   // pop for the first minute
+         string cell = NEWS_PREFIX + "A" + id;
+         ObjectSetInteger(0, cell, OBJPROP_COLOR, (fresh && now % 2 == 0) ? clrYellow : tone);
+         ObjectSetInteger(0, cell, OBJPROP_FONTSIZE, fresh ? 13 : 10);
+      }
    }
-   NewsCell("S", 10, NEWS_H - 16, "Source: MT5 economic calendar", clrDimGray);
+   NewsCell("S", 18, NEWS_H - 20, "Source: MT5 economic calendar", C'120,130,155');
 }
 
 // stage: 120 = two hours, 5 = five minutes, 0 = actual is out
@@ -1367,20 +1389,17 @@ void NewsVoiceAlert(int i, int stage)
 
 void SampleNews()
 {
-   NEWS_H = 84;
+   NEWS_H = 112;
    FindEmptySpace();
    if(NewsX < 0)
       return;
    NewsBox();
-   NewsCell("T", 10, 6, "SAMPLE ONLY - not a real release", clrGold);
-   NewsCell("H1", 10, 26, "Release", clrGray);
-   NewsCell("H2", 250, 26, "Previous", clrGray);
-   NewsCell("H3", 315, 26, "Forecast", clrGray);
-   NewsCell("H4", 380, 26, "Actual", clrGray);
-   NewsCell("N0", 10, 46, "*** Sample release", clrWhite);
-   NewsCell("P0", 250, 46, "1.0%", clrSilver);
-   NewsCell("F0", 315, 46, "1.1%", clrSilver);
-   NewsCell("A0", 380, 46, "--", clrAqua);
+   NewsHeader("SAMPLE NEWS", "not a real release");
+   NewsCell("N0", 18, 66, "Sample release", C'244,238,226');
+   NewsCell("P0", 270, 66, "1.0%", C'200,206,220');
+   NewsCell("F0", 340, 66, "1.1%", C'200,206,220');
+   NewsCell("A0", 410, 66, "1.2%", C'110,220,150');
+   NewsCell("S", 18, NEWS_H - 20, "Source: MT5 economic calendar", C'120,130,155');
 }
 
 void UpdateNews()
