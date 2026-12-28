@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.12"
+#property version   "4.13"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -23,9 +23,8 @@ input group "Sweeps and structure"
 input bool ShowSweeps = true;                 // Mark sweeps of PDH / PDL and their legs
 input bool SweepVoice = true;                 // Voice when a sweep candle closes
 input ENUM_TIMEFRAMES SweepTimeframe = PERIOD_M15; // Candles used to confirm a sweep
-input ENUM_TIMEFRAMES LegTimeframe = PERIOD_M5;    // Candles used for the leg, doji and SS
+input int LegPivotBars = 1;                   // Candles each side of the previous high / low
 input int SweepReturnCandles = 3;             // Candles allowed to close back inside
-input int DojiBodyPercent = 30;               // Body this small (% of candle) counts as a doji
 input int SwingBars = 3;                      // Candles each side of a swing point
 
 input group "History (backtesting)"
@@ -954,28 +953,28 @@ int ClosedCount(const MqlRates &r[], int n, ENUM_TIMEFRAMES tf)
    return closed;
 }
 
-// Start of the leg: last doji before the break, else the last swing point
+// The leg follows the chart: M5 chart uses M5, M15 chart uses M15
+ENUM_TIMEFRAMES LegTF()
+{
+   return (PeriodSeconds(_Period) <= 900) ? (ENUM_TIMEFRAMES)_Period : PERIOD_M15;
+}
+
+// Start of the leg: the previous high (PDL sweep) or previous low (PDH sweep)
 int LegStart(const MqlRates &l[], int from, int count, bool isHigh)
 {
-   for(int j = from - 1; j >= 0 && j >= from - 12; j--)
-   {
-      double range = l[j].high - l[j].low;
-      if(range > 0 && MathAbs(l[j].close - l[j].open) <= range * DojiBodyPercent / 100.0)
-         return j;
-   }
-   int k = MathMax(1, SwingBars);
+   int k = MathMax(1, LegPivotBars);
    for(int j = from - 1; j >= k; j--)
    {
-      bool swing = true;
-      for(int x = 1; x <= k && swing; x++)
+      bool pivot = true;
+      for(int x = 1; x <= k && pivot; x++)
       {
          if(j + x >= count)
             break;
          if(isHigh ? (l[j].low > l[j - x].low || l[j].low > l[j + x].low)
                    : (l[j].high < l[j - x].high || l[j].high < l[j + x].high))
-            swing = false;
+            pivot = false;
       }
-      if(swing)
+      if(pivot)
          return j;
    }
    return -1;
@@ -988,7 +987,7 @@ void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln
    int wait = MathMax(1, SweepReturnCandles);
    int seconds = PeriodSeconds(SweepTimeframe);
    int closed = ClosedCount(r, n, SweepTimeframe);
-   int legs = ClosedCount(l, ln, LegTimeframe);
+   int legs = ClosedCount(l, ln, LegTF());
 
    for(int i = 1; i < closed; i++)
    {
@@ -1105,7 +1104,7 @@ void DaySweeps(string prefix, int d, bool alert)
       return;
 
    MqlRates l[];
-   int ln = CopyRates(_Symbol, LegTimeframe, day - 4 * 86400, day + 2 * 86400 - 1, l);
+   int ln = CopyRates(_Symbol, LegTF(), day - 4 * 86400, day + 2 * 86400 - 1, l);
    if(ln < 2)
       return;
 
