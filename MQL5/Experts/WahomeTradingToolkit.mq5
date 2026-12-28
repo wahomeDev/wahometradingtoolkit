@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.04"
+#property version   "4.12"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -20,8 +20,12 @@ input bool NewsVoice = true;                  // Voice at 2 hours and 5 minutes 
 input bool TestNewsOnStart = false;           // Show a sample panel and play a sample warning
 
 input group "Sweeps and structure"
-input bool ShowSweeps = true;                 // Mark M15 sweeps of PDH / PDL
+input bool ShowSweeps = true;                 // Mark sweeps of PDH / PDL and their legs
 input bool SweepVoice = true;                 // Voice when a sweep candle closes
+input ENUM_TIMEFRAMES SweepTimeframe = PERIOD_M15; // Candles used to confirm a sweep
+input ENUM_TIMEFRAMES LegTimeframe = PERIOD_M5;    // Candles used for the leg, doji and SS
+input int SweepReturnCandles = 3;             // Candles allowed to close back inside
+input int DojiBodyPercent = 30;               // Body this small (% of candle) counts as a doji
 input int SwingBars = 3;                      // Candles each side of a swing point
 
 input group "History (backtesting)"
@@ -924,8 +928,162 @@ void SweepAlert(bool isHigh, datetime day)
 
    string base = isHigh ? "pdh_sweep.wav" : "pdl_sweep.wav";
    string own = InstrumentKey() + "_" + base;
-   SendWttAlert(_Symbol + ": M15 liquidity sweep of " + level,
+   SendWttAlert(_Symbol + ": liquidity sweep of " + level,
                 FileIsExist(own) ? "\\Files\\" + own : FromFiles(base));
+}
+
+void DottedLine(string name, datetime t1, double p1, datetime t2, double p2, color c, string tip)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_TREND, 0, t1, p1, t2, p2);
+   ObjectMove(0, name, 0, t1, p1);
+   ObjectMove(0, name, 1, t2, p2);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DOT);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+   ObjectSetString(0, name, OBJPROP_TOOLTIP, tip);
+   PlainObject(name);
+}
+
+int ClosedCount(const MqlRates &r[], int n, ENUM_TIMEFRAMES tf)
+{
+   int closed = n;
+   while(closed > 0 && r[closed - 1].time + PeriodSeconds(tf) > TimeCurrent())
+      closed--;
+   return closed;
+}
+
+// Start of the leg: last doji before the break, else the last swing point
+int LegStart(const MqlRates &l[], int from, int count, bool isHigh)
+{
+   for(int j = from - 1; j >= 0 && j >= from - 12; j--)
+   {
+      double range = l[j].high - l[j].low;
+      if(range > 0 && MathAbs(l[j].close - l[j].open) <= range * DojiBodyPercent / 100.0)
+         return j;
+   }
+   int k = MathMax(1, SwingBars);
+   for(int j = from - 1; j >= k; j--)
+   {
+      bool swing = true;
+      for(int x = 1; x <= k && swing; x++)
+      {
+         if(j + x >= count)
+            break;
+         if(isHigh ? (l[j].low > l[j - x].low || l[j].low > l[j + x].low)
+                   : (l[j].high < l[j - x].high || l[j].high < l[j + x].high))
+            swing = false;
+      }
+      if(swing)
+         return j;
+   }
+   return -1;
+}
+
+// r = sweep candles, l = leg candles
+void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln,
+              datetime day, double level, bool isHigh, bool alert)
+{
+   int wait = MathMax(1, SweepReturnCandles);
+   int seconds = PeriodSeconds(SweepTimeframe);
+   int closed = ClosedCount(r, n, SweepTimeframe);
+   int legs = ClosedCount(l, ln, LegTimeframe);
+
+   for(int i = 1; i < closed; i++)
+   {
+      if(r[i].time < day || r[i].time >= day + 86400)
+         continue;
+
+      // the break must start from inside the level
+      bool breaks = isHigh ? (r[i].high > level && r[i - 1].close <= level)
+                           : (r[i].low < level && r[i - 1].close >= level);
+      if(!breaks)
+         continue;
+
+      int back = -1;
+      for(int c = i; c < closed && c < i + wait; c++)
+         if(isHigh ? r[c].close < level : r[c].close > level)
+         {
+            back = c;
+            break;
+         }
+      if(back < 0)
+         continue;
+
+      // on the leg timeframe: the candle that broke the level, and the tip
+      int first = -1, tip = -1;
+      for(int q = 0; q < legs && l[q].time < r[back].time + seconds; q++)
+      {
+         if(l[q].time < r[i].time)
+            continue;
+         if(first < 0 && (isHigh ? l[q].high > level : l[q].low < level))
+            first = q;
+         if(tip < 0 || (isHigh ? l[q].high > l[tip].high : l[q].low < l[tip].low))
+            tip = q;
+      }
+      if(first < 0 || tip < 0)
+         return;   // leg candles not loaded yet
+
+      int start = LegStart(l, first, legs, isHigh);
+      double tipPrice = isHigh ? l[tip].high : l[tip].low;
+      double origin = 0;
+      int shift = -1;
+
+      if(start >= 0)
+      {
+         origin = isHigh ? l[start].low : l[start].high;
+         for(int q = tip + 1; q < legs; q++)
+         {
+            if(isHigh ? l[q].high > tipPrice : l[q].low < tipPrice)
+               break;
+            if(isHigh ? l[q].close < origin : l[q].close > origin)
+            {
+               shift = q;
+               break;
+            }
+         }
+      }
+
+      // a close back beyond the level before the shift cancels the sweep
+      int failed = -1;
+      for(int m = back + 1; m < closed; m++)
+      {
+         if(shift >= 0 && r[m].time + seconds > l[shift].time)
+            break;
+         if(isHigh ? r[m].close > level : r[m].close < level)
+         {
+            failed = m;
+            break;
+         }
+      }
+      if(failed >= 0)
+      {
+         ObjectDelete(0, id);
+         ObjectDelete(0, id + "LEG");
+         i = failed - 1;   // the failing candle may start a fresh sweep
+         continue;
+      }
+
+      SmallText(id, l[tip].time, tipPrice, "SP", clrGold, isHigh ? ANCHOR_LOWER : ANCHOR_UPPER);
+
+      if(alert && SweepVoice && EnableAlerts && r[back].time == iTime(_Symbol, SweepTimeframe, 1))
+         SweepAlert(isHigh, day);
+
+      if(start < 0)
+         return;
+
+      DottedLine(id + "LEG", l[start].time, origin, l[tip].time, tipPrice, clrGold,
+                 "Sweep leg " + DoubleToString(MathAbs(tipPrice - origin), _Digits));
+
+      if(shift >= 0)
+      {
+         color tone = isHigh ? clrSandyBrown : clrAqua;
+         DottedLine(id + "SSL", l[start].time, origin, l[shift].time, origin, tone, "Structure shift level");
+         SmallText(id + "SS", l[shift].time, origin, "SS", tone, isHigh ? ANCHOR_UPPER : ANCHOR_LOWER);
+      }
+      return;
+   }
 }
 
 // d = daily bar index (0 = today). First sweep of each level only.
@@ -940,32 +1098,20 @@ void DaySweeps(string prefix, int d, bool alert)
    if(day <= 0 || pdh <= 0.0 || pdl <= 0.0)
       return;
 
+   // earlier candles give the leg its start; the next day allows a late shift
    MqlRates r[];
-   int n = CopyRates(_Symbol, PERIOD_M15, day, day + 86399, r);
-   bool doneHigh = false, doneLow = false;
-   datetime justClosed = iTime(_Symbol, PERIOD_M15, 1);
+   int n = CopyRates(_Symbol, SweepTimeframe, day - 4 * 86400, day + 2 * 86400 - 1, r);
+   if(n < 2)
+      return;
 
-   for(int i = 0; i < n; i++)
-   {
-      if(r[i].time + 900 > TimeCurrent())
-         break;   // candle still open
+   MqlRates l[];
+   int ln = CopyRates(_Symbol, LegTimeframe, day - 4 * 86400, day + 2 * 86400 - 1, l);
+   if(ln < 2)
+      return;
 
-      string id = prefix + "SW" + IntegerToString((long)day);
-      if(!doneHigh && r[i].high > pdh && r[i].close < pdh)
-      {
-         doneHigh = true;
-         SmallText(id + "H", r[i].time, r[i].high, "SP", clrGold, ANCHOR_LOWER);
-         if(alert && SweepVoice && EnableAlerts && r[i].time == justClosed)
-            SweepAlert(true, day);
-      }
-      if(!doneLow && r[i].low < pdl && r[i].close > pdl)
-      {
-         doneLow = true;
-         SmallText(id + "L", r[i].time, r[i].low, "SP", clrGold, ANCHOR_UPPER);
-         if(alert && SweepVoice && EnableAlerts && r[i].time == justClosed)
-            SweepAlert(false, day);
-      }
-   }
+   string id = prefix + "SW" + IntegerToString((long)day);
+   OneSweep(id + "H", r, n, l, ln, day, pdh, true, alert);
+   OneSweep(id + "L", r, n, l, ln, day, pdl, false, alert);
 }
 
 // Today and the recent days shown in the normal view
