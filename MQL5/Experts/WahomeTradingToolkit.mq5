@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.17"
+#property version   "4.18"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -982,6 +982,7 @@ int LegStart(const MqlRates &l[], int from, int count, bool isHigh)
 //--------------------------- SETUP LOG -------------------------------
 
 #define EXPORT_BUTTON "WTT_BTN_EX"
+#define LOG_HEADER "Date,Level,Instrument,Timeframe,Sweep time EAT,Session,Leg size,SS,SS time EAT,Hours left,FVG,FVG top,FVG bottom,Displacement,Retest,Retest time EAT,Entry,Stop,Best R,Worst R,1R,2R,3R,Spread"
 bool   Exporting = false;       // collect rows only: no drawing, no voice
 string ExportRows[];
 int    ExportSkipped = 0;       // days with no candle data
@@ -1003,14 +1004,94 @@ string EatText(datetime serverTime, long day, string &session)
    return StringFormat("%02d:%02d", t.hour, t.min);
 }
 
+// FVG after the sweep, the retest, and what price did next.
+// Entry = near edge of the FVG, stop = sweep tip, followed for 24 hours of candles.
+// If one candle touches both stop and target, the stop is counted.
+string FvgStats(const MqlRates &l[], int closed, datetime day, bool isHigh, int tip, int shift)
+{
+   string none = ",,,,,,,,,,,,,";   // FVG top ... Spread
+   if(shift < 0)
+      return "," + none;
+
+   // first gap after the sweep tip whose middle candle is no later than SS
+   int c = -1;
+   for(int q = tip + 2; q <= shift + 1 && q < closed && c < 0; q++)
+      if(isHigh ? l[q].high < l[q - 2].low : l[q].low > l[q - 2].high)
+         c = q;
+
+   // displacement: biggest body on the way to SS against the 20 candles before
+   double biggest = 0, average = 0;
+   for(int q = tip; q <= shift; q++)
+      biggest = MathMax(biggest, MathAbs(l[q].close - l[q].open));
+   int count = 0;
+   for(int q = tip - 1; q >= 0 && count < 20; q--, count++)
+      average += MathAbs(l[q].close - l[q].open);
+   string disp = (count > 0 && average > 0) ? DoubleToString(biggest / (average / count), 1) : "";
+
+   if(c < 0)
+      return ",No,,," + disp + ",,,,,,,,,,";
+
+   double edge = isHigh ? l[c - 2].low : l[c - 2].high;   // far edge
+   double entry = isHigh ? l[c].high : l[c].low;          // near edge
+   double top = MathMax(edge, entry), bottom = MathMin(edge, entry);
+   string head = ",Yes," + DoubleToString(top, _Digits) + "," + DoubleToString(bottom, _Digits) + "," + disp + ",";
+
+   int e = -1;
+   for(int q = MathMax(c, shift) + 1; q < closed && l[q].time < day + 86400 && e < 0; q++)
+      if(isHigh ? l[q].high >= entry : l[q].low <= entry)
+         e = q;
+
+   if(e < 0)
+      return head + (TimeCurrent() >= day + 86400 ? "No" : "Waiting") + ",,,,,,,,,";
+
+   double stop = isHigh ? l[tip].high : l[tip].low;
+   double risk = MathAbs(entry - stop);
+   if(risk <= 0)
+      return head + "Yes,,,,,,,,,";
+
+   int bars = 86400 / PeriodSeconds(LegTF());
+   double best = 0, worst = 0;
+   bool stopped = false;
+   bool hit[3] = {false, false, false};
+   int q = e;
+   for(; q < closed && q < e + bars && !stopped; q++)
+   {
+      double against = isHigh ? l[q].high - entry : entry - l[q].low;
+      double forward = isHigh ? entry - l[q].low : l[q].high - entry;
+      worst = MathMax(worst, MathMin(against / risk, 1.0));
+      if(against >= risk)
+      {
+         stopped = true;
+         break;
+      }
+      if(q == e)
+         continue;   // the order inside the entry candle is unknown
+      best = MathMax(best, forward / risk);
+      for(int t = 0; t < 3; t++)
+         if(forward >= (t + 1) * risk)
+            hit[t] = true;
+   }
+
+   bool finished = stopped || q >= e + bars;
+   string targets = "";
+   for(int t = 0; t < 3; t++)
+      targets += "," + (hit[t] ? "Win" : (stopped ? "Loss" : (finished ? "Neither" : "Open")));
+
+   string session = "";
+   return head + "Yes," + EatText(l[e].time, (long)day, session) + "," +
+          DoubleToString(entry, _Digits) + "," + DoubleToString(stop, _Digits) + "," +
+          DoubleToString(best, 2) + "," + DoubleToString(worst, 2) + targets + "," +
+          DoubleToString(l[e].spread * _Point, _Digits);
+}
+
 // One row per day and level, updated when the structure shift appears
-void LogSetup(datetime day, bool isHigh, datetime sweepTime, double legSize, datetime shiftTime)
+void LogSetup(datetime day, bool isHigh, datetime sweepTime, double legSize, datetime shiftTime, string fvg)
 {
    if(!SaveSetupLog && !Exporting)
       return;
 
    string tf = StringSubstr(EnumToString(LegTF()), 7);   // M5, M15
-   string file = "SetupLog_" + _Symbol + "_" + tf + ".csv";
+   string file = "SetupLogV2_" + _Symbol + "_" + tf + ".csv";
    string key = TimeToString(day, TIME_DATE) + "," + (isHigh ? "PDH" : "PDL") + ",";
 
    string session = "", other = "";
@@ -1019,7 +1100,8 @@ void LogSetup(datetime day, bool isHigh, datetime sweepTime, double legSize, dat
    string result = (shiftTime > 0) ? "Yes" : (TimeCurrent() >= day + 86400 ? "No" : "Waiting");
 
    string row = key + _Symbol + "," + tf + "," + swept + "," + session + "," +
-                DoubleToString(legSize, _Digits) + "," + result + "," + shifted;
+                DoubleToString(legSize, _Digits) + "," + result + "," + shifted + "," +
+                DoubleToString((day + 86400 - sweepTime) / 3600.0, 1) + fvg;
 
    if(Exporting)
    {
@@ -1056,7 +1138,7 @@ void LogSetup(datetime day, bool isHigh, datetime sweepTime, double legSize, dat
    if(n == 0)
    {
       ArrayResize(lines, 1);
-      lines[0] = "Date,Level,Instrument,Timeframe,Sweep time EAT,Session,Leg size,SS,SS time EAT";
+      lines[0] = LOG_HEADER;
       n = 1;
    }
    if(found < 0)
@@ -1122,7 +1204,8 @@ void OneSweep(string id, const MqlRates &l[], int ln, datetime day, double level
 
    double tipPrice = isHigh ? l[tip].high : l[tip].low;
    LogSetup(day, isHigh, l[first].time, start >= 0 ? MathAbs(tipPrice - origin) : 0.0,
-            shift >= 0 ? l[shift].time : 0);
+            shift >= 0 ? l[shift].time : 0,
+            FvgStats(l, closed, day, isHigh, tip, start >= 0 ? shift : -1));
    if(Exporting)
       return;
    SmallText(id, l[tip].time, tipPrice, "SP", clrGold, isHigh ? ANCHOR_LOWER : ANCHOR_UPPER);
@@ -1158,7 +1241,7 @@ void DaySweeps(string prefix, int d, bool alert)
 
    // earlier candles give the leg its start
    MqlRates l[];
-   int ln = CopyRates(_Symbol, LegTF(), day - 4 * 86400, day + 86399, l);
+   int ln = CopyRates(_Symbol, LegTF(), day - 4 * 86400, day + 5 * 86400 - 1, l);
    if(ln < 2)
    {
       if(Exporting)
@@ -1224,7 +1307,7 @@ void ExportYear()
    Exporting = false;
 
    string tf = StringSubstr(EnumToString(LegTF()), 7);
-   string file = "SetupLog_" + _Symbol + "_" + tf + ".csv";
+   string file = "SetupLogV2_" + _Symbol + "_" + tf + ".csv";
    int rows = ArraySize(ExportRows);
 
    // keep older rows already in the file that this run did not rebuild
@@ -1258,7 +1341,7 @@ void ExportYear()
       Alert("Could not save " + file + ". Close it in Excel and click again.");
       return;
    }
-   FileWriteString(h, "Date,Level,Instrument,Timeframe,Sweep time EAT,Session,Leg size,SS,SS time EAT\r\n");
+   FileWriteString(h, LOG_HEADER + "\r\n");
    for(int i = 0; i < kept; i++)
       FileWriteString(h, keep[i] + "\r\n");
    for(int i = 0; i < rows; i++)
