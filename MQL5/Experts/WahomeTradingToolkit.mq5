@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.13"
+#property version   "4.14"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -994,10 +994,12 @@ void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln
       if(r[i].time < day || r[i].time >= day + 86400)
          continue;
 
-      // the break must start from inside the level
-      bool breaks = isHigh ? (r[i].high > level && r[i - 1].close <= level)
-                           : (r[i].low < level && r[i - 1].close >= level);
-      if(!breaks)
+      // Liquidity can only be taken once: a day that opens beyond the level is skipped
+      if(r[i - 1].time < day && (isHigh ? r[i].open >= level : r[i].open <= level))
+         return;
+
+      // only the first candle of the day to trade beyond the level counts
+      if(isHigh ? r[i].high <= level : r[i].low >= level)
          continue;
 
       int back = -1;
@@ -1008,7 +1010,7 @@ void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln
             break;
          }
       if(back < 0)
-         continue;
+         return;   // closed beyond and stayed: a break, not a sweep
 
       // on the leg timeframe: the candle that broke the level, and the tip
       int first = -1, tip = -1;
@@ -1060,8 +1062,7 @@ void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln
       {
          ObjectDelete(0, id);
          ObjectDelete(0, id + "LEG");
-         i = failed - 1;   // the failing candle may start a fresh sweep
-         continue;
+         return;   // level is spent for the day
       }
 
       SmallText(id, l[tip].time, tipPrice, "SP", clrGold, isHigh ? ANCHOR_LOWER : ANCHOR_UPPER);
@@ -1497,7 +1498,7 @@ void DrawNewsGroup(int lead, datetime now)
 
       string star = ShortToString(0x2605);
       NewsCell("R" + id, 18, y, star + star + star, C'240,184,90');
-      NewsCell("N" + id, 62, y, StringSubstr(News[i].name, 0, 30), C'244,238,226');
+      NewsCell("N" + id, 62, y, StringSubstr(News[i].name, 0, 27), C'244,238,226');
       NewsCell("P" + id, 270, y, Num(v.HasPreviousValue(), v.HasPreviousValue() ? v.GetPreviousValue() : 0, News[i].digits, News[i].unit), clrSilver);
       NewsCell("F" + id, 340, y, Num(v.HasForecastValue(), v.HasForecastValue() ? v.GetForecastValue() : 0, News[i].digits, News[i].unit), clrSilver);
       NewsCell("A" + id, 410, y, Num(v.HasActualValue(), v.HasActualValue() ? v.GetActualValue() : 0, News[i].digits, News[i].unit), clrAqua);
