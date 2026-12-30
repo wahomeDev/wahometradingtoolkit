@@ -1,5 +1,5 @@
 #property strict
-#property version   "4.14"
+#property version   "4.17"
 #property description "Wahome Trading Toolkit - where time meets price. Session times, key levels and alerts"
 
 //+------------------------------------------------------------------+
@@ -22,9 +22,8 @@ input bool TestNewsOnStart = false;           // Show a sample panel and play a 
 input group "Sweeps and structure"
 input bool ShowSweeps = true;                 // Mark sweeps of PDH / PDL and their legs
 input bool SweepVoice = true;                 // Voice when a sweep candle closes
-input ENUM_TIMEFRAMES SweepTimeframe = PERIOD_M15; // Candles used to confirm a sweep
+input bool SaveSetupLog = true;               // Save sweeps and SS to a CSV in MQL5\\Files
 input int LegPivotBars = 1;                   // Candles each side of the previous high / low
-input int SweepReturnCandles = 3;             // Candles allowed to close back inside
 input int SwingBars = 3;                      // Candles each side of a swing point
 
 input group "History (backtesting)"
@@ -980,113 +979,172 @@ int LegStart(const MqlRates &l[], int from, int count, bool isHigh)
    return -1;
 }
 
-// r = sweep candles, l = leg candles
-void OneSweep(string id, const MqlRates &r[], int n, const MqlRates &l[], int ln,
-              datetime day, double level, bool isHigh, bool alert)
+//--------------------------- SETUP LOG -------------------------------
+
+#define EXPORT_BUTTON "WTT_BTN_EX"
+bool   Exporting = false;       // collect rows only: no drawing, no voice
+string ExportRows[];
+int    ExportSkipped = 0;       // days with no candle data
+
+string EatText(datetime serverTime, long day, string &session)
 {
-   int wait = MathMax(1, SweepReturnCandles);
-   int seconds = PeriodSeconds(SweepTimeframe);
-   int closed = ClosedCount(r, n, SweepTimeframe);
-   int legs = ClosedCount(l, ln, LegTF());
+   long eat = (long)serverTime - ServerOffsetOn(day) + EAT_UTC_OFFSET;
+   MqlDateTime t;
+   TimeToStruct((datetime)eat, t);
 
-   for(int i = 1; i < closed; i++)
-   {
-      if(r[i].time < day || r[i].time >= day + 86400)
-         continue;
+   int uk = IsUkSummer(eat) ? 1 : 0;
+   int us = IsUsSummer(eat) ? 1 : 0;
+   int h = t.hour;
+   if(h >= 16 - us || h < 1 - us)  session = "New York";
+   else if(h >= 11 - uk)           session = "London";
+   else if(h >= 3)                 session = "Asia";
+   else                            session = "Off session";
 
-      // Liquidity can only be taken once: a day that opens beyond the level is skipped
-      if(r[i - 1].time < day && (isHigh ? r[i].open >= level : r[i].open <= level))
-         return;
+   return StringFormat("%02d:%02d", t.hour, t.min);
+}
 
-      // only the first candle of the day to trade beyond the level counts
-      if(isHigh ? r[i].high <= level : r[i].low >= level)
-         continue;
-
-      int back = -1;
-      for(int c = i; c < closed && c < i + wait; c++)
-         if(isHigh ? r[c].close < level : r[c].close > level)
-         {
-            back = c;
-            break;
-         }
-      if(back < 0)
-         return;   // closed beyond and stayed: a break, not a sweep
-
-      // on the leg timeframe: the candle that broke the level, and the tip
-      int first = -1, tip = -1;
-      for(int q = 0; q < legs && l[q].time < r[back].time + seconds; q++)
-      {
-         if(l[q].time < r[i].time)
-            continue;
-         if(first < 0 && (isHigh ? l[q].high > level : l[q].low < level))
-            first = q;
-         if(tip < 0 || (isHigh ? l[q].high > l[tip].high : l[q].low < l[tip].low))
-            tip = q;
-      }
-      if(first < 0 || tip < 0)
-         return;   // leg candles not loaded yet
-
-      int start = LegStart(l, first, legs, isHigh);
-      double tipPrice = isHigh ? l[tip].high : l[tip].low;
-      double origin = 0;
-      int shift = -1;
-
-      if(start >= 0)
-      {
-         origin = isHigh ? l[start].low : l[start].high;
-         for(int q = tip + 1; q < legs; q++)
-         {
-            if(isHigh ? l[q].high > tipPrice : l[q].low < tipPrice)
-               break;
-            if(isHigh ? l[q].close < origin : l[q].close > origin)
-            {
-               shift = q;
-               break;
-            }
-         }
-      }
-
-      // a close back beyond the level before the shift cancels the sweep
-      int failed = -1;
-      for(int m = back + 1; m < closed; m++)
-      {
-         if(shift >= 0 && r[m].time + seconds > l[shift].time)
-            break;
-         if(isHigh ? r[m].close > level : r[m].close < level)
-         {
-            failed = m;
-            break;
-         }
-      }
-      if(failed >= 0)
-      {
-         ObjectDelete(0, id);
-         ObjectDelete(0, id + "LEG");
-         return;   // level is spent for the day
-      }
-
-      SmallText(id, l[tip].time, tipPrice, "SP", clrGold, isHigh ? ANCHOR_LOWER : ANCHOR_UPPER);
-
-      if(alert && SweepVoice && EnableAlerts && r[back].time == iTime(_Symbol, SweepTimeframe, 1))
-         SweepAlert(isHigh, day);
-
-      if(start < 0)
-         return;
-
-      DottedLine(id + "LEG", l[start].time, origin, l[tip].time, tipPrice, clrGold,
-                 "Sweep leg " + DoubleToString(MathAbs(tipPrice - origin), _Digits));
-
-      if(shift >= 0)
-      {
-         color tone = isHigh ? clrSandyBrown : clrAqua;
-         DottedLine(id + "SSL", l[start].time, origin, l[shift].time, origin, tone, "Structure shift level");
-         SmallText(id + "SS", l[shift].time, origin, "SS", tone, isHigh ? ANCHOR_UPPER : ANCHOR_LOWER);
-      }
+// One row per day and level, updated when the structure shift appears
+void LogSetup(datetime day, bool isHigh, datetime sweepTime, double legSize, datetime shiftTime)
+{
+   if(!SaveSetupLog && !Exporting)
       return;
+
+   string tf = StringSubstr(EnumToString(LegTF()), 7);   // M5, M15
+   string file = "SetupLog_" + _Symbol + "_" + tf + ".csv";
+   string key = TimeToString(day, TIME_DATE) + "," + (isHigh ? "PDH" : "PDL") + ",";
+
+   string session = "", other = "";
+   string swept = EatText(sweepTime, (long)day, session);
+   string shifted = (shiftTime > 0) ? EatText(shiftTime, (long)day, other) : "";
+   string result = (shiftTime > 0) ? "Yes" : (TimeCurrent() >= day + 86400 ? "No" : "Waiting");
+
+   string row = key + _Symbol + "," + tf + "," + swept + "," + session + "," +
+                DoubleToString(legSize, _Digits) + "," + result + "," + shifted;
+
+   if(Exporting)
+   {
+      int e = ArraySize(ExportRows);
+      ArrayResize(ExportRows, e + 1, 500);
+      ExportRows[e] = row;
+      return;
+   }
+
+   string lines[];
+   int n = 0, found = -1;
+   int h = FileOpen(file, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+   if(h != INVALID_HANDLE)
+   {
+      while(!FileIsEnding(h))
+      {
+         string line = FileReadString(h);
+         if(line == "")
+            continue;
+         ArrayResize(lines, n + 1);
+         lines[n] = line;
+         if(StringFind(line, key) == 0)
+            found = n;
+         n++;
+      }
+      FileClose(h);
+   }
+   else if(FileIsExist(file))
+      return;   // open in another program: do not overwrite it
+
+   if(found >= 0 && lines[found] == row)
+      return;
+
+   if(n == 0)
+   {
+      ArrayResize(lines, 1);
+      lines[0] = "Date,Level,Instrument,Timeframe,Sweep time EAT,Session,Leg size,SS,SS time EAT";
+      n = 1;
+   }
+   if(found < 0)
+   {
+      ArrayResize(lines, n + 1);
+      found = n;
+      n++;
+   }
+   lines[found] = row;
+
+   h = FileOpen(file, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(h == INVALID_HANDLE)
+      return;   // usually open in Excel; it is retried on the next refresh
+   for(int i = 0; i < n; i++)
+      FileWriteString(h, lines[i] + "\r\n");
+   FileClose(h);
+}
+
+// First time today that PDH or PDL is taken (a wick counts), its leg,
+// and the structure shift (a candle CLOSE beyond the start of the leg).
+// Everything uses the chart's own timeframe.
+void OneSweep(string id, const MqlRates &l[], int ln, datetime day, double level,
+              bool isHigh, bool alert)
+{
+   int closed = ClosedCount(l, ln, LegTF());
+   int first = -1;
+
+   for(int q = 1; q < closed; q++)
+   {
+      if(l[q].time < day || l[q].time >= day + 86400)
+         continue;
+
+      // a day that opens beyond the level has already taken it
+      if(l[q - 1].time < day && (isHigh ? l[q].open >= level : l[q].open <= level))
+         return;
+
+      if(isHigh ? l[q].high > level : l[q].low < level)
+      {
+         first = q;
+         break;
+      }
+   }
+   if(first < 0)
+      return;
+
+   int start = LegStart(l, first, closed, isHigh);
+   double origin = 0;
+   if(start >= 0)
+      origin = isHigh ? l[start].low : l[start].high;
+
+   // the tip keeps moving until the shift, or the end of the day
+   int tip = first, shift = -1;
+   for(int q = first; q < closed && l[q].time < day + 86400; q++)
+   {
+      if(isHigh ? l[q].high > l[tip].high : l[q].low < l[tip].low)
+         tip = q;
+      if(start >= 0 && (isHigh ? l[q].close < origin : l[q].close > origin))
+      {
+         shift = q;
+         break;
+      }
+   }
+
+   double tipPrice = isHigh ? l[tip].high : l[tip].low;
+   LogSetup(day, isHigh, l[first].time, start >= 0 ? MathAbs(tipPrice - origin) : 0.0,
+            shift >= 0 ? l[shift].time : 0);
+   if(Exporting)
+      return;
+   SmallText(id, l[tip].time, tipPrice, "SP", clrGold, isHigh ? ANCHOR_LOWER : ANCHOR_UPPER);
+
+   if(alert && SweepVoice && EnableAlerts && l[first].time == iTime(_Symbol, LegTF(), 1))
+      SweepAlert(isHigh, day);
+
+   if(start < 0)
+      return;
+
+   DottedLine(id + "LEG", l[start].time, origin, l[tip].time, tipPrice, clrGold,
+              "Sweep leg " + DoubleToString(MathAbs(tipPrice - origin), _Digits));
+
+   if(shift >= 0)
+   {
+      color tone = isHigh ? clrSandyBrown : clrAqua;
+      DottedLine(id + "SSL", l[start].time, origin, l[shift].time, origin, tone, "Structure shift level");
+      SmallText(id + "SS", l[shift].time, origin, "SS", tone, isHigh ? ANCHOR_UPPER : ANCHOR_LOWER);
    }
 }
 
-// d = daily bar index (0 = today). First sweep of each level only.
+// d = daily bar index (0 = today)
 void DaySweeps(string prefix, int d, bool alert)
 {
    if(!ShowSweeps)
@@ -1098,20 +1156,19 @@ void DaySweeps(string prefix, int d, bool alert)
    if(day <= 0 || pdh <= 0.0 || pdl <= 0.0)
       return;
 
-   // earlier candles give the leg its start; the next day allows a late shift
-   MqlRates r[];
-   int n = CopyRates(_Symbol, SweepTimeframe, day - 4 * 86400, day + 2 * 86400 - 1, r);
-   if(n < 2)
-      return;
-
+   // earlier candles give the leg its start
    MqlRates l[];
-   int ln = CopyRates(_Symbol, LegTF(), day - 4 * 86400, day + 2 * 86400 - 1, l);
+   int ln = CopyRates(_Symbol, LegTF(), day - 4 * 86400, day + 86399, l);
    if(ln < 2)
+   {
+      if(Exporting)
+         ExportSkipped++;
       return;
+   }
 
    string id = prefix + "SW" + IntegerToString((long)day);
-   OneSweep(id + "H", r, n, l, ln, day, pdh, true, alert);
-   OneSweep(id + "L", r, n, l, ln, day, pdl, false, alert);
+   OneSweep(id + "H", l, ln, day, pdh, true, alert);
+   OneSweep(id + "L", l, ln, day, pdl, false, alert);
 }
 
 // Today and the recent days shown in the normal view
@@ -1126,6 +1183,94 @@ void DrawRecentDays()
    }
 }
 
+//--------------------------- ONE YEAR EXPORT -------------------------
+
+void ExportButton()
+{
+   if(ObjectFind(0, EXPORT_BUTTON) < 0)
+      ObjectCreate(0, EXPORT_BUTTON, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_CORNER, CORNER_LEFT_LOWER);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_XDISTANCE, 320);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_YDISTANCE, 40);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_XSIZE, 140);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_YSIZE, 24);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_BGCOLOR, clrDimGray);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_STATE, false);
+   ObjectSetString(0, EXPORT_BUTTON, OBJPROP_TEXT, "EXPORT 1 YEAR");
+}
+
+void ExportYear()
+{
+   if(!ShowSweeps)
+   {
+      Alert("Turn ShowSweeps on before exporting.");
+      return;
+   }
+
+   Comment("Exporting one year of setups, please wait...");
+   ChartRedraw(0);
+   uint began = GetTickCount();
+
+   Exporting = true;
+   ExportSkipped = 0;
+   ArrayResize(ExportRows, 0);
+
+   datetime from = TimeCurrent() - 365 * 86400;
+   int oldest = iBarShift(_Symbol, PERIOD_D1, from);
+   for(int d = oldest; d >= 0 && !IsStopped(); d--)
+      DaySweeps("", d, false);
+   Exporting = false;
+
+   string tf = StringSubstr(EnumToString(LegTF()), 7);
+   string file = "SetupLog_" + _Symbol + "_" + tf + ".csv";
+   int rows = ArraySize(ExportRows);
+
+   // keep older rows already in the file that this run did not rebuild
+   string keep[];
+   int kept = 0;
+   int h = FileOpen(file, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+   if(h != INVALID_HANDLE)
+   {
+      while(!FileIsEnding(h))
+      {
+         string line = FileReadString(h);
+         if(line == "" || StringFind(line, "Date,") == 0)
+            continue;
+         string key = StringSubstr(line, 0, 15);   // "yyyy.mm.dd,PDx,"
+         bool rebuilt = false;
+         for(int i = 0; i < rows && !rebuilt; i++)
+            rebuilt = (StringFind(ExportRows[i], key) == 0);
+         if(!rebuilt)
+         {
+            ArrayResize(keep, kept + 1, 500);
+            keep[kept++] = line;
+         }
+      }
+      FileClose(h);
+   }
+
+   h = FileOpen(file, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   Comment("");
+   if(h == INVALID_HANDLE)
+   {
+      Alert("Could not save " + file + ". Close it in Excel and click again.");
+      return;
+   }
+   FileWriteString(h, "Date,Level,Instrument,Timeframe,Sweep time EAT,Session,Leg size,SS,SS time EAT\r\n");
+   for(int i = 0; i < kept; i++)
+      FileWriteString(h, keep[i] + "\r\n");
+   for(int i = 0; i < rows; i++)
+      FileWriteString(h, ExportRows[i] + "\r\n");
+   FileClose(h);
+
+   datetime firstData = (datetime)SeriesInfoInteger(_Symbol, LegTF(), SERIES_FIRSTDATE);
+   Alert(StringFormat("%s: %d setups saved in %d seconds. %s data starts %s. Days skipped: %d.",
+                      file, rows, (int)((GetTickCount() - began) / 1000), tf,
+                      TimeToString(firstData, TIME_DATE), ExportSkipped));
+}
+
 //--------------------------- SUGGESTED STRUCTURE ---------------------
 
 string StructureKey = "";
@@ -1137,6 +1282,7 @@ string BreakState(string id) { return "WTT_MSS_" + _Symbol + "_" + IntegerToStri
 
 void StructureButton()
 {
+   ExportButton();
    if(ObjectFind(0, MS_BUTTON) < 0)
       ObjectCreate(0, MS_BUTTON, OBJ_BUTTON, 0, 0, 0);
    ObjectSetInteger(0, MS_BUTTON, OBJPROP_CORNER, CORNER_LEFT_LOWER);
@@ -1249,6 +1395,12 @@ void DrawStructure()
 
 void StructureClick(string name)
 {
+   if(name == EXPORT_BUTTON)
+   {
+      ObjectSetInteger(0, EXPORT_BUTTON, OBJPROP_STATE, false);
+      ExportYear();
+      return;
+   }
    if(name == MS_BUTTON)
       GlobalVariableSet(StructureFlag(), StructureOn() ? 0.0 : 1.0);
    else if(StringFind(name, MS_PREFIX + "L_") == 0)
@@ -1694,6 +1846,7 @@ void OnDeinit(const int reason)
    ObjectsDeleteAll(0, DAY_PREFIX);
    ObjectsDeleteAll(0, MS_PREFIX);
    ObjectDelete(0, MS_BUTTON);
+   ObjectDelete(0, EXPORT_BUTTON);
    ChartRedraw(0);
    Print("Wahome Trading Toolkit removed.");
 }
